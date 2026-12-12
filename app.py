@@ -479,6 +479,53 @@ def get_site_wait_seconds(cab, pr_page, default_sec=0):
     return float(default_sec)
 
 
+def inspect_pr_structure(pr_page, cab=None, label=""):
+    """Inspect and log PR.SOCIAL DOM buttons/links/texts and cab-data timing/status fields for smart diagnostics."""
+    try:
+        info = pr_page.evaluate("""() => {
+            const btns = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+                .map(el => ({
+                    tag: el.tagName.toLowerCase(),
+                    text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60),
+                    aria: (el.getAttribute('aria-label') || '').trim().slice(0, 40),
+                    cls: (el.className && typeof el.className === 'string') ? el.className.slice(0, 60) : '',
+                    visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+                }))
+                .filter(x => x.visible && (x.text || x.aria));
+
+            const cabEl = document.querySelector('script#cab-data');
+            let cabKeys = null;
+            let cabSample = null;
+            if (cabEl && cabEl.textContent) {
+                try {
+                    const parsed = JSON.parse(cabEl.textContent);
+                    cabKeys = Object.keys(parsed || {});
+                    const p = parsed.page || {};
+                    cabSample = {
+                        pageKeys: Object.keys(p),
+                        settings: parsed.settings || p.settings || null,
+                        listMeta: p.list ? {
+                            total: p.list.total,
+                            count: Array.isArray(p.list.rows) ? p.list.rows.length : 0,
+                            extraKeys: Object.keys(p.list).filter(k => k !== 'rows')
+                        } : null
+                    };
+                } catch (e) {}
+            }
+            return {
+                url: location.href,
+                buttons: btns.slice(0, 25),
+                cabKeys,
+                cabSample
+            };
+        }""")
+        log(f"🔎 [فحص الهيكل {label}] الأزرار الظاهرة: {json.dumps(info.get('buttons', []), ensure_ascii=False)}")
+        if info.get("cabSample") is not None:
+            log(f"🔎 [فحص cab-data {label}] {json.dumps(info.get('cabSample'), ensure_ascii=False)}")
+    except Exception as exc:
+        log(f"⚠️ تعذر فحص هيكل الصفحة ({label}): {exc}")
+
+
 def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
@@ -535,6 +582,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     has_verify = _is_any_visible(pr_page, verify_selectors)
     if not has_verify:
         log(f"⏭️ لم يتم العثور على زر التحقق للمهمة #{task_id}؛ الضغط على 'المهمة التالية'")
+        inspect_pr_structure(pr_page, label=f"task#{task_id}")
         _click_if_visible(
             pr_page,
             [
@@ -728,6 +776,7 @@ def worker_loop():
                         continue
 
                     log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام؛ استمرار التنفيذ حتى ظهور رسالة استراحة")
+                    inspect_pr_structure(pr_page, cab=cab, label="loop_start")
 
                     site_wait_sec = get_site_wait_seconds(cab, pr_page, default_sec=0.0)
                     for row in ig_rows:
