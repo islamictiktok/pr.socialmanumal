@@ -125,11 +125,11 @@ def parse_cookies(raw_json, default_domain):
 # ============================================================
 # Optional Low-RAM Route Filter (Off by default for compatibility)
 # ============================================================
-def apply_optional_routing(context):
+def apply_optional_routing(context, block_images=False):
     if not BLOCK_HEAVY_MEDIA:
         return
 
-    blocked_types = {"media", "font", "image"}
+    blocked_types = {"media", "font", "image"} if block_images else {"media", "font"}
 
     def _route_handler(route):
         if route.request.resource_type in blocked_types:
@@ -392,9 +392,13 @@ def read_cab_data(pr_page):
 def open_pr_tasks(pr_page):
     try:
         pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=45000)
+        try:
+            pr_page.wait_for_load_state("networkidle", timeout=12000)
+        except Exception:
+            pass
 
         cab = None
-        for _ in range(12):
+        for _ in range(18):
             cab = read_cab_data(pr_page)
             if cab and isinstance(cab, dict):
                 break
@@ -403,10 +407,11 @@ def open_pr_tasks(pr_page):
         if not cab:
             try:
                 title = (pr_page.title() or "").strip()
+                snippet = " ".join((pr_page.locator("body").inner_text(timeout=1500) or "").split())[:120]
             except Exception:
-                title = ""
+                title, snippet = "", ""
             log(
-                f"⚠️ لم يظهر cab-data بعد في ({pr_page.url}) [title={title[:60]}]؛ "
+                f"⚠️ لم يظهر cab-data بعد في ({pr_page.url}) [title={title[:60]} | body={snippet}]؛ "
                 "سيتم المحاولة مرة أخرى في الدورة القادمة"
             )
             return None
@@ -669,6 +674,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
         )
+        apply_optional_routing(ig_ctx, block_images=True)
         ig_ctx.add_cookies(ig_cookies)
         ig_page = ig_ctx.new_page()
 
@@ -790,7 +796,7 @@ def worker_loop():
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
-                apply_optional_routing(ctx)
+                apply_optional_routing(ctx, block_images=False)
                 ctx.add_cookies(pr_cookies)
 
                 pr_page = ctx.new_page()
