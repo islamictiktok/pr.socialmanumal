@@ -529,19 +529,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
-    verify_selectors = [
-        "button:has-text('التحقق من متابعتي')",
-        "button:has-text('التحقق')",
-        "button:has-text('تحقق')",
-        "button:has-text('Check')",
-        "button:has-text('Verify')",
-        "a:has-text('التحقق من متابعتي')",
-        "a:has-text('تحقق')",
-    ]
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    # Site-configured wait before starting (0 by default unless site specifies)
     if site_wait_sec > 0:
         log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع قبل البدء للمهمة #{task_id}...")
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
@@ -572,15 +562,36 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     else:
         log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id}")
 
-    # Site-configured wait after clicking Start (0 by default unless site specifies)
     if site_wait_sec > 0:
         log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع بعد البدء للمهمة #{task_id}...")
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # If verification button is NOT found, click "المهمة التالية" and skip IG execution
-    has_verify = _is_any_visible(pr_page, verify_selectors)
+    # Detect active task bar/card (.act) or verification button even when exact text varies
+    active_act = pr_page.locator("button.act, a.act, [class*='act']").first
+    has_active_act = False
+    act_text = ""
+    try:
+        if active_act.count() > 0 and active_act.is_visible(timeout=800):
+            has_active_act = True
+            act_text = (active_act.inner_text(timeout=800) or "").strip()
+    except Exception:
+        pass
+
+    verify_selectors = [
+        "button:has-text('التحقق من متابعتي')",
+        "button:has-text('التحقق')",
+        "button:has-text('تحقق')",
+        "button:has-text('Check')",
+        "button:has-text('Verify')",
+        "a:has-text('التحقق من متابعتي')",
+        "a:has-text('تحقق')",
+        "button.act",
+        "a.act",
+    ]
+    has_verify = has_active_act or _is_any_visible(pr_page, verify_selectors)
+
     if not has_verify:
-        log(f"⏭️ لم يتم العثور على زر التحقق للمهمة #{task_id}؛ الضغط على 'المهمة التالية'")
+        log(f"⏭️ لم يتم العثور على زر التحقق أو مهمة نشطة للمهمة #{task_id}؛ الضغط على 'المهمة التالية'")
         inspect_pr_structure(pr_page, label=f"task#{task_id}")
         _click_if_visible(
             pr_page,
@@ -592,6 +603,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             ],
         )
         return False
+
+    if act_text:
+        log(f"🎯 تم رصد المهمة النشطة في الواجهة: {act_text}")
 
     # Open temporary IG page, wait for follow/like to complete on IG, then close IG page immediately
     ig_ctx = None
@@ -638,12 +652,26 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if site_wait_sec > 0:
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # Click verification button
-    checked = _click_if_visible(pr_page, verify_selectors)
+    # Click verification button (or .act control if it triggers verification)
+    checked = _click_if_visible(
+        pr_page,
+        [
+            "button:has-text('التحقق من متابعتي')",
+            "button:has-text('التحقق')",
+            "button:has-text('تحقق')",
+            "button:has-text('Check')",
+            "button:has-text('Verify')",
+            "a:has-text('التحقق من متابعتي')",
+            "a:has-text('تحقق')",
+            "button.act",
+            "a.act",
+        ],
+    )
     if checked:
-        log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
+        log(f"🔘 تم الضغط على زر التحقق/المتابعة للمهمة #{task_id}")
+        pr_page.wait_for_timeout(1500)
 
-    # Click "المهمة التالية" / next task button so UI advances immediately
+    # Click "المهمة التالية" / next task button if present
     next_clicked = _click_if_visible(
         pr_page,
         [
