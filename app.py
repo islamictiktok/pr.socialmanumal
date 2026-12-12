@@ -419,6 +419,10 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
+    # Wait 5 seconds before starting task interaction so "بدء" / Start button renders cleanly
+    log(f"⏱️ انتظار 5 ثوانٍ لظهور زر البدء للمهمة #{task_id}...")
+    pr_page.wait_for_timeout(5000)
+
     # Step 1: Select/open task item in list if needed
     item = pr_page.locator(f"[data-id='{task_id}'], [data-task-id='{task_id}']").first
     if item.count() == 0 and target:
@@ -427,7 +431,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         try:
             if item.is_visible(timeout=1200):
                 item.click(timeout=4000)
-                pr_page.wait_for_timeout(1000)
+                pr_page.wait_for_timeout(1200)
         except Exception:
             pass
 
@@ -442,6 +446,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         ],
     )
     if started:
+        log(f"✅ تم الضغط على زر 'بدء' للمهمة #{task_id}")
         pr_page.wait_for_timeout(1200)
     else:
         log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id} (قد تكون غير متاحة أو قيد التنفيذ)")
@@ -509,7 +514,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     else:
         log(f"ℹ️ زر التحقق غير ظاهر للمهمة #{task_id}؛ البحث عن 'المهمة التالية' مباشرة")
 
-    # Step 5: Click "المهمة التالية" / next task button so queue moves forward
+    # Step 5: Click "المهمة التالية" / next task button so UI advances cleanly
     next_clicked = _click_if_visible(
         pr_page,
         [
@@ -524,6 +529,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         pr_page.wait_for_timeout(1200)
 
     return bool(checked or next_clicked or ok)
+
 
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
@@ -605,10 +611,16 @@ def worker_loop():
                     continue
 
                 set_stat("status", "running")
-                log("🚀 بدء حلقة تنفيذ المهام المستمرة (إغلاق تبويب إنستغرام بعد كل مهمة)")
+                log("🚀 بدء حلقة تنفيذ المهام المستمرة (صفحة المهام مفتوحة باستمرار)")
 
                 while True:
-                    cab = open_pr_tasks(pr_page)
+                    # Keep pr_page open without forcing full reload if already on tasks page and cab exists
+                    current_cab = read_cab_data(pr_page) if PR_TASKS_URL.split("?")[0] in (pr_page.url or "") else None
+                    if current_cab and isinstance(current_cab, dict):
+                        cab = current_cab
+                    else:
+                        cab = open_pr_tasks(pr_page)
+
                     if not cab:
                         if page_has_break_message(pr_page):
                             log(f"☕ ظهرت رسالة استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
@@ -655,14 +667,16 @@ def worker_loop():
                             log(f"⚠️ لم تكتمل المهمة #{row.get('id')}؛ متابعة المهمة التالية")
 
                         processed += 1
-                        wait_time = cooldown + random.randint(1, 3)
-                        log(f"⏳ انتظار التهدئة {wait_time}s قبل المهمة التالية...")
+                        wait_time = max(5, cooldown)
+                        log(f"⏳ انتظار {wait_time}s قبل المهمة التالية...")
                         time.sleep(wait_time)
 
-                    # Refresh tasks page right away unless break message appeared
+                    # Only reload tasks page if break message appeared or rows need fresh pull
                     if page_has_break_message(pr_page):
                         log(f"☕ استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
+                    else:
+                        cab = open_pr_tasks(pr_page)
 
         except PlaywrightTimeoutError as exc:
             log(f"⏳ مهلة تحميل في المتصفح: {exc}؛ إعادة تهيئة المتصفح والمتابعة")
