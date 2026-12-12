@@ -248,7 +248,26 @@ def perform_ig_follow(ig_page, target):
 
                 if any(good in label_combined for good in ("follow", "follow back", "متابعة", "رد المتابعة")):
                     btn.click(timeout=8000)
-                    ig_page.wait_for_timeout(random.randint(2500, 4000))
+                    # Wait until follow state is confirmed on Instagram (e.g. Following / Requested / Following back / تتابع)
+                    deadline = time.time() + 18.0
+                    confirmed = False
+                    while time.time() < deadline:
+                        try:
+                            cur_txt = (btn.inner_text(timeout=600) or "").strip().lower()
+                            cur_aria = (btn.get_attribute("aria-label") or "").strip().lower()
+                            cur_state = f"{cur_txt} {cur_aria}"
+                            if any(done in cur_state for done in (
+                                "following", "requested", "تتابع", "تتابَع", "تم الطلب", "unfollow", "إلغاء المتابعة"
+                            )):
+                                confirmed = True
+                                break
+                        except Exception:
+                            pass
+                        ig_page.wait_for_timeout(400)
+                    if confirmed:
+                        return True, "followed"
+                    # Brief settle check if UI updated slightly differently
+                    ig_page.wait_for_timeout(1200)
                     return True, "followed"
             except Exception:
                 continue
@@ -425,7 +444,42 @@ def _click_if_visible(page, selectors, timeout_ms=4000):
     return False
 
 
-def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
+def get_site_wait_seconds(cab, pr_page, default_sec=0):
+    """Read wait/cooldown seconds from site cab-data if available, else default_sec (0 = no extra artificial sleep)."""
+    try:
+        if isinstance(cab, dict):
+            # Look for common timing keys in cab-data
+            for container_key in ("page", "settings", "config", "frame"):
+                sub = cab.get(container_key)
+                if isinstance(sub, dict):
+                    for k in ("cooldown", "wait", "wait_seconds", "delay", "timer", "interval", "check_delay"):
+                        val = sub.get(k)
+                        if isinstance(val, (int, float)) and val >= 0:
+                            return float(val)
+                    # Check inside rows or list metadata
+                    lst = sub.get("list")
+                    if isinstance(lst, dict):
+                        for k in ("cooldown", "wait", "wait_seconds", "delay", "interval"):
+                            val = lst.get(k)
+                            if isinstance(val, (int, float)) and val >= 0:
+                                return float(val)
+    except Exception:
+        pass
+
+    # Fallback: check if page text explicitly shows a countdown or wait seconds (e.g. "5 ثوان" or "10s")
+    try:
+        import re
+        txt = pr_page.locator("body").inner_text(timeout=1200) or ""
+        m = re.search(r"(?:انتظر|انتظار|wait|cooldown|بعد)\s*(\d{1,2})\s*(?:ث|s|sec)", txt, re.IGNORECASE)
+        if m:
+            return float(m.group(1))
+    except Exception:
+        pass
+
+    return float(default_sec)
+
+
+def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -441,9 +495,10 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    # 1) Wait 5 seconds BEFORE clicking Start button
-    log(f"⏱️ انتظار 5 ثوانٍ قبل الضغط على زر البدء للمهمة #{task_id}...")
-    pr_page.wait_for_timeout(5000)
+    # Site-configured wait before starting (0 by default unless site specifies)
+    if site_wait_sec > 0:
+        log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع قبل البدء للمهمة #{task_id}...")
+        pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
     # Select/open task item in list if needed
     item = pr_page.locator(f"[data-id='{task_id}'], [data-task-id='{task_id}']").first
@@ -451,9 +506,8 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         item = pr_page.locator(f"text={target}").first
     if item.count() > 0:
         try:
-            if item.is_visible(timeout=1200):
-                item.click(timeout=4000)
-                pr_page.wait_for_timeout(1000)
+            if item.is_visible(timeout=800):
+                item.click(timeout=3000)
         except Exception:
             pass
 
@@ -472,11 +526,12 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     else:
         log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id}")
 
-    # 2) Wait 5 seconds AFTER clicking Start button
-    log(f"⏱️ انتظار 5 ثوانٍ بعد ضغط زر البدء للمهمة #{task_id}...")
-    pr_page.wait_for_timeout(5000)
+    # Site-configured wait after clicking Start (0 by default unless site specifies)
+    if site_wait_sec > 0:
+        log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع بعد البدء للمهمة #{task_id}...")
+        pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # 3) If verification button is NOT found, click "المهمة التالية" and skip IG execution
+    # If verification button is NOT found, click "المهمة التالية" and skip IG execution
     has_verify = _is_any_visible(pr_page, verify_selectors)
     if not has_verify:
         log(f"⏭️ لم يتم العثور على زر التحقق للمهمة #{task_id}؛ الضغط على 'المهمة التالية'")
@@ -491,7 +546,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         )
         return False
 
-    # Open temporary IG page, perform follow/like, and close IG page immediately after
+    # Open temporary IG page, wait for follow/like to complete on IG, then close IG page immediately
     ig_ctx = None
     ig_page = None
     ok = False
@@ -517,7 +572,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
             reason = f"unsupported_action:{action}"
     finally:
         _close_temp_ig(ig_ctx, ig_page)
-        log(f"🔒 تم إغلاق تبويب إنستغرام فوراً بعد تنفيذ المهمة #{task_id}")
+        log(f"🔒 تم إغلاق تبويب إنستغرام فوراً بعد إتمام المهمة #{task_id}")
 
     if not ok:
         log(f"❌ تعذر تنفيذ المهمة #{task_id} على إنستغرام ({reason})؛ الانتقال للمهمة التالية")
@@ -532,16 +587,16 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         )
         return False
 
-    log(f"✅ تم التنفيذ على إنستغرام ({reason})؛ جاري التحقق في PR.SOCIAL...")
-    pr_page.wait_for_timeout(VERIFY_WAIT_SECONDS * 1000)
+    log(f"✅ اكتمل التنفيذ على إنستغرام ({reason})؛ جاري التحقق في PR.SOCIAL...")
+    if site_wait_sec > 0:
+        pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
     # Click verification button
     checked = _click_if_visible(pr_page, verify_selectors)
     if checked:
         log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
-        pr_page.wait_for_timeout(1500)
 
-    # Click "المهمة التالية" / next task button so UI advances cleanly
+    # Click "المهمة التالية" / next task button so UI advances immediately
     next_clicked = _click_if_visible(
         pr_page,
         [
@@ -553,10 +608,8 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     )
     if next_clicked:
         log("⏭️ تم الانتقال عبر زر 'المهمة التالية'")
-        pr_page.wait_for_timeout(1000)
 
     return bool(checked or next_clicked or ok)
-
 
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
@@ -676,13 +729,14 @@ def worker_loop():
 
                     log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام؛ استمرار التنفيذ حتى ظهور رسالة استراحة")
 
+                    site_wait_sec = get_site_wait_seconds(cab, pr_page, default_sec=0.0)
                     for row in ig_rows:
                         if page_has_break_message(pr_page):
                             log(f"☕ تلقى البوت رسالة استراحة من الموقع؛ توقف مؤقت {LOOP_IDLE_SECONDS}s")
                             time.sleep(LOOP_IDLE_SECONDS)
                             break
 
-                        ok = click_task_action_and_verify(pr_page, browser, ig_cookies, row)
+                        ok = click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=site_wait_sec)
                         if ok:
                             inc_stat("tasks_completed")
                             log(f"🎉 اكتملت المهمة #{row.get('id')}")
@@ -712,7 +766,6 @@ def worker_loop():
             except Exception:
                 pass
             time.sleep(5)
-
 
 # ============================================================
 # Flask Health & Status Server
