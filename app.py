@@ -401,13 +401,15 @@ def _close_temp_ig(ig_ctx, ig_page):
 
 
 def _is_any_visible(page, selectors):
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=700):
-                return True
-        except Exception:
-            continue
+    for _ in range(3):
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible(timeout=450):
+                    return True
+            except Exception:
+                continue
+        page.wait_for_timeout(500)
     return False
 
 
@@ -439,11 +441,11 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    # Wait 5 seconds so "بدء" / Start button renders cleanly
-    log(f"⏱️ انتظار 5 ثوانٍ لظهور زر البدء للمهمة #{task_id}...")
+    # 1) Wait 5 seconds BEFORE clicking Start button
+    log(f"⏱️ انتظار 5 ثوانٍ قبل الضغط على زر البدء للمهمة #{task_id}...")
     pr_page.wait_for_timeout(5000)
 
-    # Step 1: Select/open task item in list if needed
+    # Select/open task item in list if needed
     item = pr_page.locator(f"[data-id='{task_id}'], [data-task-id='{task_id}']").first
     if item.count() == 0 and target:
         item = pr_page.locator(f"text={target}").first
@@ -455,7 +457,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         except Exception:
             pass
 
-    # Step 2: Click "بدء" / "Start" button on task detail panel
+    # Click "بدء" / "Start" button on task detail panel
     started = _click_if_visible(
         pr_page,
         [
@@ -467,14 +469,17 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     )
     if started:
         log(f"✅ تم الضغط على زر 'بدء' للمهمة #{task_id}")
-        pr_page.wait_for_timeout(1200)
     else:
         log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id}")
 
-    # Check if verification button is present after clicking Start; only execute on IG if present
+    # 2) Wait 5 seconds AFTER clicking Start button
+    log(f"⏱️ انتظار 5 ثوانٍ بعد ضغط زر البدء للمهمة #{task_id}...")
+    pr_page.wait_for_timeout(5000)
+
+    # 3) If verification button is NOT found, click "المهمة التالية" and skip IG execution
     has_verify = _is_any_visible(pr_page, verify_selectors)
     if not has_verify:
-        log(f"⏭️ زر التحقق غير موجود بعد الضغط على بدء للمهمة #{task_id}؛ تخطي إنستغرام والانتقال للتالية")
+        log(f"⏭️ لم يتم العثور على زر التحقق للمهمة #{task_id}؛ الضغط على 'المهمة التالية'")
         _click_if_visible(
             pr_page,
             [
@@ -486,7 +491,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         )
         return False
 
-    # Step 3: Open temporary IG page, perform follow/like, and close IG page immediately after
+    # Open temporary IG page, perform follow/like, and close IG page immediately after
     ig_ctx = None
     ig_page = None
     ok = False
@@ -530,13 +535,13 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     log(f"✅ تم التنفيذ على إنستغرام ({reason})؛ جاري التحقق في PR.SOCIAL...")
     pr_page.wait_for_timeout(VERIFY_WAIT_SECONDS * 1000)
 
-    # Step 4: Click verification button
+    # Click verification button
     checked = _click_if_visible(pr_page, verify_selectors)
     if checked:
         log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
         pr_page.wait_for_timeout(1500)
 
-    # Step 5: Click "المهمة التالية" / next task button so UI advances cleanly
+    # Click "المهمة التالية" / next task button so UI advances cleanly
     next_clicked = _click_if_visible(
         pr_page,
         [
@@ -707,6 +712,7 @@ def worker_loop():
             except Exception:
                 pass
             time.sleep(5)
+
 
 # ============================================================
 # Flask Health & Status Server
