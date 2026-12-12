@@ -400,6 +400,17 @@ def _close_temp_ig(ig_ctx, ig_page):
         pass
 
 
+def _is_any_visible(page, selectors):
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=700):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _click_if_visible(page, selectors, timeout_ms=4000):
     for sel in selectors:
         try:
@@ -416,10 +427,19 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
+    verify_selectors = [
+        "button:has-text('التحقق من متابعتي')",
+        "button:has-text('التحقق')",
+        "button:has-text('تحقق')",
+        "button:has-text('Check')",
+        "button:has-text('Verify')",
+        "a:has-text('التحقق من متابعتي')",
+        "a:has-text('تحقق')",
+    ]
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    # Wait 5 seconds before starting task interaction so "بدء" / Start button renders cleanly
+    # Wait 5 seconds so "بدء" / Start button renders cleanly
     log(f"⏱️ انتظار 5 ثوانٍ لظهور زر البدء للمهمة #{task_id}...")
     pr_page.wait_for_timeout(5000)
 
@@ -431,7 +451,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         try:
             if item.is_visible(timeout=1200):
                 item.click(timeout=4000)
-                pr_page.wait_for_timeout(1200)
+                pr_page.wait_for_timeout(1000)
         except Exception:
             pass
 
@@ -449,7 +469,22 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
         log(f"✅ تم الضغط على زر 'بدء' للمهمة #{task_id}")
         pr_page.wait_for_timeout(1200)
     else:
-        log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id} (قد تكون غير متاحة أو قيد التنفيذ)")
+        log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id}")
+
+    # Check if verification button is present after clicking Start; only execute on IG if present
+    has_verify = _is_any_visible(pr_page, verify_selectors)
+    if not has_verify:
+        log(f"⏭️ زر التحقق غير موجود بعد الضغط على بدء للمهمة #{task_id}؛ تخطي إنستغرام والانتقال للتالية")
+        _click_if_visible(
+            pr_page,
+            [
+                "button:has-text('المهمة التالية')",
+                "a:has-text('المهمة التالية')",
+                "button:has-text('Next task')",
+                "a:has-text('Next task')",
+            ],
+        )
+        return False
 
     # Step 3: Open temporary IG page, perform follow/like, and close IG page immediately after
     ig_ctx = None
@@ -495,24 +530,11 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     log(f"✅ تم التنفيذ على إنستغرام ({reason})؛ جاري التحقق في PR.SOCIAL...")
     pr_page.wait_for_timeout(VERIFY_WAIT_SECONDS * 1000)
 
-    # Step 4: Click "التحقق من متابعتي" / verify button if visible
-    checked = _click_if_visible(
-        pr_page,
-        [
-            "button:has-text('التحقق من متابعتي')",
-            "button:has-text('التحقق')",
-            "button:has-text('تحقق')",
-            "button:has-text('Check')",
-            "button:has-text('Verify')",
-            "a:has-text('التحقق من متابعتي')",
-            "a:has-text('تحقق')",
-        ],
-    )
+    # Step 4: Click verification button
+    checked = _click_if_visible(pr_page, verify_selectors)
     if checked:
         log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
-        pr_page.wait_for_timeout(1800)
-    else:
-        log(f"ℹ️ زر التحقق غير ظاهر للمهمة #{task_id}؛ البحث عن 'المهمة التالية' مباشرة")
+        pr_page.wait_for_timeout(1500)
 
     # Step 5: Click "المهمة التالية" / next task button so UI advances cleanly
     next_clicked = _click_if_visible(
@@ -526,7 +548,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     )
     if next_clicked:
         log("⏭️ تم الانتقال عبر زر 'المهمة التالية'")
-        pr_page.wait_for_timeout(1200)
+        pr_page.wait_for_timeout(1000)
 
     return bool(checked or next_clicked or ok)
 
@@ -614,7 +636,6 @@ def worker_loop():
                 log("🚀 بدء حلقة تنفيذ المهام المستمرة (صفحة المهام مفتوحة باستمرار)")
 
                 while True:
-                    # Keep pr_page open without forcing full reload if already on tasks page and cab exists
                     current_cab = read_cab_data(pr_page) if PR_TASKS_URL.split("?")[0] in (pr_page.url or "") else None
                     if current_cab and isinstance(current_cab, dict):
                         cab = current_cab
@@ -626,7 +647,7 @@ def worker_loop():
                             log(f"☕ ظهرت رسالة استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
                             time.sleep(LOOP_IDLE_SECONDS)
                         else:
-                            time.sleep(10)
+                            time.sleep(5)
                         continue
 
                     if page_has_break_message(pr_page):
@@ -635,7 +656,6 @@ def worker_loop():
                         continue
 
                     page_data = cab.get("page", {})
-                    cooldown = max(DEFAULT_COOLDOWN, int(page_data.get("cooldown_sec") or DEFAULT_COOLDOWN))
                     switch_to_instagram_filter(pr_page)
 
                     rows = page_data.get("list", {}).get("rows", [])
@@ -650,7 +670,6 @@ def worker_loop():
                         continue
 
                     log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام؛ استمرار التنفيذ حتى ظهور رسالة استراحة")
-                    processed = 0
 
                     for row in ig_rows:
                         if page_has_break_message(pr_page):
@@ -666,12 +685,6 @@ def worker_loop():
                             inc_stat("tasks_failed")
                             log(f"⚠️ لم تكتمل المهمة #{row.get('id')}؛ متابعة المهمة التالية")
 
-                        processed += 1
-                        wait_time = max(5, cooldown)
-                        log(f"⏳ انتظار {wait_time}s قبل المهمة التالية...")
-                        time.sleep(wait_time)
-
-                    # Only reload tasks page if break message appeared or rows need fresh pull
                     if page_has_break_message(pr_page):
                         log(f"☕ استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
@@ -685,7 +698,7 @@ def worker_loop():
                     browser.close()
             except Exception:
                 pass
-            time.sleep(10)
+            time.sleep(5)
         except Exception as exc:
             log(f"❌ خطأ في حلقة المتصفح: {type(exc).__name__}: {str(exc)[:220]}؛ إعادة تشغيل المتصفح والمتابعة")
             try:
@@ -693,7 +706,7 @@ def worker_loop():
                     browser.close()
             except Exception:
                 pass
-            time.sleep(15)
+            time.sleep(5)
 
 # ============================================================
 # Flask Health & Status Server
