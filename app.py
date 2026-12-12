@@ -315,22 +315,39 @@ def read_cab_data(pr_page):
 
 def open_pr_tasks(pr_page):
     try:
-        pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=40000)
-        pr_page.wait_for_timeout(2500)
+        pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=45000)
 
-        cab = read_cab_data(pr_page)
-        if not cab or not cab.get("frame", {}).get("ok"):
-            log(f"❌ جلسة PR.SOCIAL غير صالحة أو لم يتم تحميل صفحة المهام ({pr_page.url})")
+        # Wait up to ~10s for script#cab-data to appear (handles slow render / challenge)
+        cab = None
+        for _ in range(10):
+            cab = read_cab_data(pr_page)
+            if cab and isinstance(cab, dict):
+                break
+            pr_page.wait_for_timeout(1000)
+
+        if not cab:
+            try:
+                title = (pr_page.title() or "").strip()
+            except Exception:
+                title = ""
+            log(
+                f"⚠️ لم يظهر cab-data بعد في ({pr_page.url}) [title={title[:60]}]؛ "
+                "قد تكون الصفحة قيد التحميل أو تواجه فحص متصفح"
+            )
+            return None
+
+        frame = cab.get("frame") if isinstance(cab.get("frame"), dict) else {}
+        if frame.get("ok") is False:
+            log(f"❌ جلسة PR.SOCIAL غير صالحة أو تم التحويل ({pr_page.url})")
             set_stat("pr_logged_in", False)
             return None
 
-        user = cab.get("frame", {}).get("user", {}).get("username", "unknown")
+        user = (frame.get("user") or {}).get("username") or "unknown"
         log(f"✅ جلسة PR.SOCIAL نشطة للحساب: {user}")
         set_stat("pr_logged_in", True)
         return cab
     except Exception as exc:
-        log(f"❌ خطأ أثناء فتح صفحة مهام PR.SOCIAL: {exc}")
-        set_stat("pr_logged_in", False)
+        log(f"⚠️ خطأ أثناء فتح صفحة مهام PR.SOCIAL ({pr_page.url}): {type(exc).__name__}: {str(exc)[:140]}")
         return None
 
 
