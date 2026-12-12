@@ -17,7 +17,7 @@ PR_COOKIES_RAW = os.getenv("PR_COOKIES_JSON", "[]")
 IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-MAX_TASKS_PER_CYCLE = max(1, min(10, int(os.getenv("MAX_TASKS_PER_CYCLE", "5"))))
+MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
 DEFAULT_COOLDOWN = max(5, int(os.getenv("DEFAULT_COOLDOWN", "8")))
 VERIFY_WAIT_SECONDS = max(3, int(os.getenv("VERIFY_WAIT_SECONDS", "6")))
@@ -349,6 +349,57 @@ def switch_to_instagram_filter(pr_page):
         pass
 
 
+def page_has_break_message(pr_page):
+    """Detect if PR.SOCIAL is asking for a rest/break or has no available tasks."""
+    break_phrases = (
+        "استراحة",
+        "خذ استراحة",
+        "راحة",
+        "انتظار",
+        "لا توجد مهام",
+        "no tasks",
+        "take a break",
+        "break",
+        "limit reached",
+        "الحد المسموح",
+        "مهامك اليومية",
+    )
+    try:
+        body_txt = (pr_page.locator("body").inner_text(timeout=2000) or "").lower()
+        return any(phrase in body_txt for phrase in break_phrases)
+    except Exception:
+        return False
+
+
+def _open_temp_ig_page(ctx, cookies):
+    """Create a fresh Instagram tab/context for a single action and close it immediately after."""
+    ig_ctx = ctx.browser.new_context(
+        viewport={"width": 1024, "height": 720},
+        locale="en-US",
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+    )
+    ig_ctx.add_cookies(cookies)
+    ig_page = ig_ctx.new_page()
+    return ig_ctx, ig_page
+
+
+def _close_temp_ig(ig_ctx, ig_page):
+    try:
+        if ig_page and not ig_page.is_closed():
+            ig_page.close()
+    except Exception:
+        pass
+    try:
+        if ig_ctx:
+            ig_ctx.close()
+    except Exception:
+        pass
+
+
 def _click_if_visible(page, selectors, timeout_ms=4000):
     for sel in selectors:
         try:
@@ -361,7 +412,7 @@ def _click_if_visible(page, selectors, timeout_ms=4000):
     return False
 
 
-def click_task_action_and_verify(pr_page, ig_page, row):
+def click_task_action_and_verify(pr_page, browser, ig_cookies, row):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -395,19 +446,37 @@ def click_task_action_and_verify(pr_page, ig_page, row):
     else:
         log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id} (قد تكون غير متاحة أو قيد التنفيذ)")
 
-    # Step 3: Perform action on Instagram
-    if action == "follow":
-        ok, reason = perform_ig_follow(ig_page, target)
-    elif action == "like":
-        ok, reason = perform_ig_like(ig_page, target)
-    else:
-        log(f"⚠️ نوع مهمة غير مدعوم حالياً: {action}")
-        return False
+    # Step 3: Open temporary IG page, perform follow/like, and close IG page immediately after
+    ig_ctx = None
+    ig_page = None
+    ok = False
+    reason = "unknown"
+    try:
+        ig_ctx = browser.new_context(
+            viewport={"width": 1024, "height": 720},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        ig_ctx.add_cookies(ig_cookies)
+        ig_page = ig_ctx.new_page()
+
+        if action == "follow":
+            ok, reason = perform_ig_follow(ig_page, target)
+        elif action == "like":
+            ok, reason = perform_ig_like(ig_page, target)
+        else:
+            reason = f"unsupported_action:{action}"
+    finally:
+        _close_temp_ig(ig_ctx, ig_page)
+        log(f"🔒 تم إغلاق تبويب إنستغرام فوراً بعد تنفيذ المهمة #{task_id}")
 
     if not ok:
-        log(f"❌ فشل التنفيذ على إنستغرام للمهمة #{task_id}: {reason}")
-        # Even if IG step didn't run/find button, try clicking "المهمة التالية" so queue moves on
-        next_clicked = _click_if_visible(
+        log(f"❌ تعذر تنفيذ المهمة #{task_id} على إنستغرام ({reason})؛ الانتقال للمهمة التالية")
+        _click_if_visible(
             pr_page,
             [
                 "button:has-text('المهمة التالية')",
@@ -416,15 +485,12 @@ def click_task_action_and_verify(pr_page, ig_page, row):
                 "a:has-text('Next task')",
             ],
         )
-        if next_clicked:
-            log("⏭️ تم الضغط على 'المهمة التالية' بعد تعذر تنفيذ المهمة الحالية")
-            pr_page.wait_for_timeout(1200)
         return False
 
     log(f"✅ تم التنفيذ على إنستغرام ({reason})؛ جاري التحقق في PR.SOCIAL...")
     pr_page.wait_for_timeout(VERIFY_WAIT_SECONDS * 1000)
 
-    # Step 4: Click "التحقق من متابعتي" / verify button if present
+    # Step 4: Click "التحقق من متابعتي" / verify button if visible
     checked = _click_if_visible(
         pr_page,
         [
@@ -439,11 +505,11 @@ def click_task_action_and_verify(pr_page, ig_page, row):
     )
     if checked:
         log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
-        pr_page.wait_for_timeout(2000)
+        pr_page.wait_for_timeout(1800)
     else:
         log(f"ℹ️ زر التحقق غير ظاهر للمهمة #{task_id}؛ البحث عن 'المهمة التالية' مباشرة")
 
-    # Step 5: Click "المهمة التالية" / next task button if present so UI advances cleanly
+    # Step 5: Click "المهمة التالية" / next task button so queue moves forward
     next_clicked = _click_if_visible(
         pr_page,
         [
@@ -455,10 +521,9 @@ def click_task_action_and_verify(pr_page, ig_page, row):
     )
     if next_clicked:
         log("⏭️ تم الانتقال عبر زر 'المهمة التالية'")
-        pr_page.wait_for_timeout(1500)
+        pr_page.wait_for_timeout(1200)
 
-    return bool(checked or next_clicked)
-
+    return bool(checked or next_clicked or ok)
 
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
@@ -503,17 +568,34 @@ def worker_loop():
                     ),
                 )
                 apply_optional_routing(ctx)
-                ctx.add_cookies(pr_cookies + ig_cookies)
+                ctx.add_cookies(pr_cookies)
 
                 pr_page = ctx.new_page()
-                ig_page = ctx.new_page()
 
+                # Quick one-time IG session check, then close IG immediately to save RAM
                 set_stat("status", "verifying_sessions")
-                if not verify_ig_session(ig_page):
-                    set_stat("status", "ig_session_invalid")
-                    browser.close()
-                    time.sleep(LOOP_IDLE_SECONDS)
-                    continue
+                ig_ctx_check = None
+                ig_page_check = None
+                try:
+                    ig_ctx_check = browser.new_context(
+                        viewport={"width": 1024, "height": 720},
+                        locale="en-US",
+                        user_agent=(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/131.0.0.0 Safari/537.36"
+                        ),
+                    )
+                    ig_ctx_check.add_cookies(ig_cookies)
+                    ig_page_check = ig_ctx_check.new_page()
+                    if not verify_ig_session(ig_page_check):
+                        set_stat("status", "ig_session_invalid")
+                        _close_temp_ig(ig_ctx_check, ig_page_check)
+                        browser.close()
+                        time.sleep(LOOP_IDLE_SECONDS)
+                        continue
+                finally:
+                    _close_temp_ig(ig_ctx_check, ig_page_check)
 
                 cab = open_pr_tasks(pr_page)
                 if not cab:
@@ -523,11 +605,20 @@ def worker_loop():
                     continue
 
                 set_stat("status", "running")
-                log("🚀 بدء حلقة تنفيذ المهام من واجهة الموقع")
+                log("🚀 بدء حلقة تنفيذ المهام المستمرة (إغلاق تبويب إنستغرام بعد كل مهمة)")
 
                 while True:
                     cab = open_pr_tasks(pr_page)
                     if not cab:
+                        if page_has_break_message(pr_page):
+                            log(f"☕ ظهرت رسالة استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
+                            time.sleep(LOOP_IDLE_SECONDS)
+                        else:
+                            time.sleep(10)
+                        continue
+
+                    if page_has_break_message(pr_page):
+                        log(f"☕ ظهرت رسالة استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
 
@@ -542,47 +633,53 @@ def worker_loop():
                     ]
 
                     if not ig_rows:
-                        log(f"ℹ️ لا توجد مهام إنستغرام متاحة حالياً؛ انتظار {LOOP_IDLE_SECONDS}s")
+                        log(f"☕ لا توجد مهام متاحة / رسالة استراحة؛ انتظار {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
 
-                    log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام في الصفحة")
+                    log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام؛ استمرار التنفيذ حتى ظهور رسالة استراحة")
                     processed = 0
 
-                    for row in ig_rows[:MAX_TASKS_PER_CYCLE]:
-                        ok = click_task_action_and_verify(pr_page, ig_page, row)
+                    for row in ig_rows:
+                        if page_has_break_message(pr_page):
+                            log(f"☕ تلقى البوت رسالة استراحة من الموقع؛ توقف مؤقت {LOOP_IDLE_SECONDS}s")
+                            time.sleep(LOOP_IDLE_SECONDS)
+                            break
+
+                        ok = click_task_action_and_verify(pr_page, browser, ig_cookies, row)
                         if ok:
                             inc_stat("tasks_completed")
-                            log(f"🎉 اكتمل التحقق من المهمة #{row.get('id')}")
+                            log(f"🎉 اكتملت المهمة #{row.get('id')}")
                         else:
                             inc_stat("tasks_failed")
-                            log(f"⚠️ لم يكتمل التحقق من المهمة #{row.get('id')}")
+                            log(f"⚠️ لم تكتمل المهمة #{row.get('id')}؛ متابعة المهمة التالية")
 
                         processed += 1
-                        wait_time = cooldown + random.randint(2, 5)
+                        wait_time = cooldown + random.randint(1, 3)
                         log(f"⏳ انتظار التهدئة {wait_time}s قبل المهمة التالية...")
                         time.sleep(wait_time)
 
-                    log(f"✅ انتهت الدورة (نُفذ {processed} مهام)؛ راحة {LOOP_IDLE_SECONDS}s")
-                    time.sleep(LOOP_IDLE_SECONDS)
+                    # Refresh tasks page right away unless break message appeared
+                    if page_has_break_message(pr_page):
+                        log(f"☕ استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
+                        time.sleep(LOOP_IDLE_SECONDS)
 
         except PlaywrightTimeoutError as exc:
-            log(f"⏳ مهلة تحميل في المتصفح: {exc}؛ إعادة تهيئة المتصفح")
+            log(f"⏳ مهلة تحميل في المتصفح: {exc}؛ إعادة تهيئة المتصفح والمتابعة")
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            time.sleep(10)
+        except Exception as exc:
+            log(f"❌ خطأ في حلقة المتصفح: {type(exc).__name__}: {str(exc)[:220]}؛ إعادة تشغيل المتصفح والمتابعة")
             try:
                 if browser:
                     browser.close()
             except Exception:
                 pass
             time.sleep(15)
-        except Exception as exc:
-            log(f"❌ خطأ في حلقة المتصفح: {type(exc).__name__}: {str(exc)[:220]}؛ إعادة تشغيل المتصفح")
-            try:
-                if browser:
-                    browser.close()
-            except Exception:
-                pass
-            time.sleep(20)
-
 
 # ============================================================
 # Flask Health & Status Server
