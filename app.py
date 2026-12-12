@@ -1,10 +1,8 @@
 import json
 import os
 import random
-import re
 import threading
 import time
-from urllib.parse import urlparse
 
 from flask import Flask, jsonify
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
@@ -19,10 +17,11 @@ PR_COOKIES_RAW = os.getenv("PR_COOKIES_JSON", "[]")
 IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "5")))
-LOOP_IDLE_SECONDS = max(10, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
+MAX_TASKS_PER_CYCLE = max(1, min(5, int(os.getenv("MAX_TASKS_PER_CYCLE", "3"))))
+LOOP_IDLE_SECONDS = max(20, int(os.getenv("LOOP_IDLE_SECONDS", "60")))
 DEFAULT_COOLDOWN = max(5, int(os.getenv("DEFAULT_COOLDOWN", "8")))
 VERIFY_WAIT_SECONDS = max(3, int(os.getenv("VERIFY_WAIT_SECONDS", "6")))
+BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "true").strip().lower() not in ("0", "false", "no")
 
 # ============================================================
 # Runtime State
@@ -124,6 +123,66 @@ def parse_cookies(raw_json, default_domain):
 
 
 # ============================================================
+# Low-RAM Context & Route Optimization
+# ============================================================
+def apply_low_ram_routing(context):
+    """Block heavy media/fonts/analytics to keep Chromium RAM footprint low."""
+    if not BLOCK_HEAVY_MEDIA:
+        return
+
+    blocked_types = {"image", "media", "font"}
+    blocked_domains = (
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "hotjar.com",
+        "clarity.ms",
+        "facebook.com/tr",
+        "cdninstagram.com/v/",
+    )
+
+    def _route_handler(route):
+        req = route.request
+        url_lower = req.url.lower()
+        if req.resource_type in blocked_types or any(d in url_lower for d in blocked_domains):
+            try:
+                route.abort()
+                return
+            except Exception:
+                pass
+        try:
+            route.continue_()
+        except Exception:
+            pass
+
+    try:
+        context.route("**/*", _route_handler)
+    except Exception:
+        pass
+
+
+def dismiss_ig_popups(ig_page):
+    """Dismiss common Instagram login/cookie/notification dialogs if visible."""
+    popup_selectors = [
+        "button:has-text('Allow all cookies')",
+        "button:has-text('Accept all')",
+        "button:has-text('السماح بجميع ملفات تعريف الارتباط')",
+        "button:has-text('Not now')",
+        "button:has-text('Not Now')",
+        "button:has-text('ليس الآن')",
+        "[role='dialog'] button:has-text('Close')",
+    ]
+    for sel in popup_selectors:
+        try:
+            loc = ig_page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=800):
+                loc.click(timeout=1500)
+                ig_page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+
+# ============================================================
 # Instagram Browser Actions
 # ============================================================
 def extract_ig_target_url(target):
@@ -139,7 +198,8 @@ def extract_ig_target_url(target):
 def verify_ig_session(ig_page):
     try:
         ig_page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=35000)
-        ig_page.wait_for_timeout(3000)
+        ig_page.wait_for_timeout(2500)
+        dismiss_ig_popups(ig_page)
         url = ig_page.url.lower()
         if "accounts/login" in url or "challenge" in url:
             log(f"❌ جلسة إنستغرام غير صالحة أو تطلب تحقق: {ig_page.url}")
@@ -162,24 +222,51 @@ def perform_ig_follow(ig_page, target):
     try:
         ig_page.goto(url, wait_until="domcontentloaded", timeout=35000)
         ig_page.wait_for_timeout(random.randint(2500, 4000))
+        dismiss_ig_popups(ig_page)
 
-        # Check if already following
+        # Wait briefly for action controls to render
+        try:
+            ig_page.locator("header button, header [role='button'], main button, main [role='button']").first.wait_for(
+                state="visible", timeout=7000
+            )
+        except Exception:
+            pass
+
+        # Check if already following / requested
         already_loc = ig_page.locator(
-            "header button:has-text('Following'), header button:has-text('Requested'), "
-            "header button:has-text('تتابع'), header button:has-text('تم الطلب')"
+            "header button:has-text('Following'), header [role='button']:has-text('Following'), "
+            "header button:has-text('Requested'), header [role='button']:has-text('Requested'), "
+            "header button:has-text('تتابع'), header [role='button']:has-text('تتابَع'), "
+            "header button:has-text('تم الطلب')"
         )
         if already_loc.count() > 0:
             return True, "already_following"
 
-        follow_btn = ig_page.locator(
-            "header button:has-text('Follow'), header button:has-text('متابعة')"
-        ).first
-        if follow_btn.count() == 0:
-            return False, "follow_button_not_found"
+        # Broaden selector to cover both <button> and [role='button'] inside or near profile header
+        follow_candidates = ig_page.locator(
+            "header button, header [role='button'], main section button, main section [role='button']"
+        )
+        total = follow_candidates.count()
+        for idx in range(min(total, 12)):
+            btn = follow_candidates.nth(idx)
+            try:
+                if not btn.is_visible():
+                    continue
+                txt = (btn.inner_text(timeout=1000) or "").strip()
+                aria = (btn.get_attribute("aria-label") or "").strip()
+                label_combined = f"{txt} {aria}".lower()
 
-        follow_btn.click(timeout=10000)
-        ig_page.wait_for_timeout(random.randint(2500, 4000))
-        return True, "followed"
+                if any(bad in label_combined for bad in ("following", "requested", "unfollow", "تتابع", "إلغاء المتابعة", "message", "مراسلة")):
+                    continue
+
+                if any(good in label_combined for good in ("follow", "follow back", "متابعة", "رد المتابعة")):
+                    btn.click(timeout=8000)
+                    ig_page.wait_for_timeout(random.randint(2200, 3500))
+                    return True, "followed"
+            except Exception:
+                continue
+
+        return False, "follow_button_not_found"
     except Exception as exc:
         return False, f"ig_follow_error: {type(exc).__name__}: {str(exc)[:140]}"
 
@@ -192,6 +279,7 @@ def perform_ig_like(ig_page, target):
     try:
         ig_page.goto(url, wait_until="domcontentloaded", timeout=35000)
         ig_page.wait_for_timeout(random.randint(2500, 4000))
+        dismiss_ig_popups(ig_page)
 
         unlike_loc = ig_page.locator("svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']")
         if unlike_loc.count() > 0:
@@ -201,8 +289,8 @@ def perform_ig_like(ig_page, target):
         if like_svg.count() == 0:
             return False, "like_button_not_found"
 
-        like_svg.locator("xpath=ancestor::*[@role='button'][1]").click(timeout=10000)
-        ig_page.wait_for_timeout(random.randint(2500, 4000))
+        like_svg.locator("xpath=ancestor::*[@role='button'][1]").click(timeout=8000)
+        ig_page.wait_for_timeout(random.randint(2200, 3500))
         return True, "liked"
     except Exception as exc:
         return False, f"ig_like_error: {type(exc).__name__}: {str(exc)[:140]}"
@@ -213,23 +301,26 @@ def perform_ig_like(ig_page, target):
 # ============================================================
 def read_cab_data(pr_page):
     try:
-        raw = pr_page.locator("script#cab-data").text_content(timeout=10000)
+        loc = pr_page.locator("script#cab-data")
+        if loc.count() == 0:
+            return None
+        raw = loc.first.text_content(timeout=4000)
         if not raw:
             return None
         return json.loads(raw)
     except Exception as exc:
-        log(f"⚠️ تعذر قراءة cab-data من الصفحة: {exc}")
+        log(f"⚠️ تعذر قراءة cab-data من الصفحة ({pr_page.url}): {exc}")
         return None
 
 
 def open_pr_tasks(pr_page):
     try:
         pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=40000)
-        pr_page.wait_for_timeout(3500)
+        pr_page.wait_for_timeout(2500)
 
         cab = read_cab_data(pr_page)
         if not cab or not cab.get("frame", {}).get("ok"):
-            log(f"❌ جلسة PR.SOCIAL غير صالحة أو لم يتم تحميل الصفحة ({pr_page.url})")
+            log(f"❌ جلسة PR.SOCIAL غير صالحة أو لم يتم تحميل صفحة المهام ({pr_page.url})")
             set_stat("pr_logged_in", False)
             return None
 
@@ -248,7 +339,7 @@ def switch_to_instagram_filter(pr_page):
         ig_tab = pr_page.locator("[data-net='instagram'], a[href*='net=instagram'], button:has-text('Instagram')").first
         if ig_tab.count() > 0:
             ig_tab.click(timeout=5000)
-            pr_page.wait_for_timeout(2000)
+            pr_page.wait_for_timeout(1500)
     except Exception:
         pass
 
@@ -268,7 +359,7 @@ def click_task_action_and_verify(pr_page, ig_page, row):
     if card.count() > 0:
         start_btn = card.locator("button, a").first
         try:
-            with pr_page.context.expect_page(timeout=4000) as popup_info:
+            with pr_page.context.expect_page(timeout=3500) as popup_info:
                 start_btn.click(timeout=5000)
             popup = popup_info.value
             popup.close()
@@ -277,7 +368,7 @@ def click_task_action_and_verify(pr_page, ig_page, row):
                 start_btn.click(timeout=5000)
             except Exception:
                 pass
-        pr_page.wait_for_timeout(1500)
+        pr_page.wait_for_timeout(1200)
 
     # 2. Perform action on Instagram using authenticated IG context
     if action == "follow":
@@ -305,13 +396,12 @@ def click_task_action_and_verify(pr_page, ig_page, row):
         if check_btn.count() > 0:
             try:
                 check_btn.click(timeout=6000)
-                pr_page.wait_for_timeout(3500)
+                pr_page.wait_for_timeout(3000)
                 verified = True
             except Exception as exc:
                 log(f"⚠️ تعذر النقر على زر التحقق للمهمة #{task_id}: {exc}")
 
     if not verified:
-        # Fallback: click any visible check/verify button on page
         any_check = pr_page.locator(
             "button:has-text('Check'), button:has-text('Verify'), "
             "button:has-text('تحقق'), button:has-text('فحص')"
@@ -319,12 +409,34 @@ def click_task_action_and_verify(pr_page, ig_page, row):
         if any_check.count() > 0:
             try:
                 any_check.click(timeout=6000)
-                pr_page.wait_for_timeout(3500)
+                pr_page.wait_for_timeout(3000)
                 verified = True
             except Exception:
                 pass
 
     return verified
+
+
+def launch_low_ram_browser(playwright_obj):
+    return playwright_obj.chromium.launch(
+        headless=HEADLESS,
+        args=[
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--metrics-recording-only",
+            "--mute-audio",
+            "--no-first-run",
+            "--js-flags=--max-old-space-size=256",
+            "--disable-blink-features=AutomationControlled",
+        ],
+    )
 
 
 def worker_loop():
@@ -337,106 +449,102 @@ def worker_loop():
         log("🛑 يجب ضبط PR_COOKIES_JSON و IG_COOKIES_JSON في متغيرات البيئة")
         return
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=HEADLESS,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-blink-features=AutomationControlled",
-            ],
-        )
+    while True:
+        browser = None
+        try:
+            with sync_playwright() as p:
+                browser = launch_low_ram_browser(p)
 
-        # Separate browser contexts so PR.SOCIAL and Instagram cookies stay isolated
-        pr_context = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="ar",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        ig_context = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
+                # Single browser context with two tabs to save memory vs two full contexts
+                ctx = browser.new_context(
+                    viewport={"width": 1024, "height": 720},
+                    locale="ar",
+                    user_agent=(
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                )
+                apply_low_ram_routing(ctx)
+                ctx.add_cookies(pr_cookies + ig_cookies)
 
-        pr_context.add_cookies(pr_cookies)
-        ig_context.add_cookies(ig_cookies)
+                pr_page = ctx.new_page()
+                ig_page = ctx.new_page()
 
-        pr_page = pr_context.new_page()
-        ig_page = ig_context.new_page()
+                set_stat("status", "verifying_sessions")
+                if not verify_ig_session(ig_page):
+                    set_stat("status", "ig_session_invalid")
+                    browser.close()
+                    time.sleep(LOOP_IDLE_SECONDS)
+                    continue
 
-        set_stat("status", "verifying_sessions")
-        if not verify_ig_session(ig_page):
-            set_stat("status", "ig_session_invalid")
-            browser.close()
-            return
-
-        cab = open_pr_tasks(pr_page)
-        if not cab:
-            set_stat("status", "pr_session_invalid")
-            browser.close()
-            return
-
-        set_stat("status", "running")
-        log("🚀 بدء حلقة تنفيذ المهام من واجهة الموقع")
-
-        while True:
-            try:
                 cab = open_pr_tasks(pr_page)
                 if not cab:
+                    set_stat("status", "pr_session_invalid")
+                    browser.close()
                     time.sleep(LOOP_IDLE_SECONDS)
                     continue
 
-                page_data = cab.get("page", {})
-                cooldown = max(DEFAULT_COOLDOWN, int(page_data.get("cooldown_sec") or DEFAULT_COOLDOWN))
-                switch_to_instagram_filter(pr_page)
+                set_stat("status", "running")
+                log("🚀 بدء حلقة تنفيذ المهام من واجهة الموقع (وضع استهلاك منخفض للذاكرة)")
 
-                rows = page_data.get("list", {}).get("rows", [])
-                ig_rows = [
-                    r for r in rows
-                    if r.get("platform") == "instagram" and r.get("action") in ("follow", "like")
-                ]
+                while True:
+                    cab = open_pr_tasks(pr_page)
+                    if not cab:
+                        time.sleep(LOOP_IDLE_SECONDS)
+                        continue
 
-                if not ig_rows:
-                    log(f"ℹ️ لا توجد مهام إنستغرام متاحة حالياً؛ انتظار {LOOP_IDLE_SECONDS}s")
+                    page_data = cab.get("page", {})
+                    cooldown = max(DEFAULT_COOLDOWN, int(page_data.get("cooldown_sec") or DEFAULT_COOLDOWN))
+                    switch_to_instagram_filter(pr_page)
+
+                    rows = page_data.get("list", {}).get("rows", [])
+                    ig_rows = [
+                        r for r in rows
+                        if r.get("platform") == "instagram" and r.get("action") in ("follow", "like")
+                    ]
+
+                    if not ig_rows:
+                        log(f"ℹ️ لا توجد مهام إنستغرام متاحة حالياً؛ انتظار {LOOP_IDLE_SECONDS}s")
+                        time.sleep(LOOP_IDLE_SECONDS)
+                        continue
+
+                    log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام في الصفحة")
+                    processed = 0
+
+                    for row in ig_rows[:MAX_TASKS_PER_CYCLE]:
+                        ok = click_task_action_and_verify(pr_page, ig_page, row)
+                        if ok:
+                            inc_stat("tasks_completed")
+                            log(f"🎉 اكتمل التحقق من المهمة #{row.get('id')}")
+                        else:
+                            inc_stat("tasks_failed")
+                            log(f"⚠️ لم يكتمل التحقق من المهمة #{row.get('id')}")
+
+                        processed += 1
+                        wait_time = cooldown + random.randint(2, 5)
+                        log(f"⏳ انتظار التهدئة {wait_time}s قبل المهمة التالية...")
+                        time.sleep(wait_time)
+
+                    log(f"✅ انتهت الدورة (نُفذ {processed} مهام)؛ راحة {LOOP_IDLE_SECONDS}s")
                     time.sleep(LOOP_IDLE_SECONDS)
-                    continue
 
-                log(f"📋 تم العثور على {len(ig_rows)} مهمة إنستغرام في الصفحة")
-                processed = 0
-
-                for row in ig_rows[:MAX_TASKS_PER_CYCLE]:
-                    ok = click_task_action_and_verify(pr_page, ig_page, row)
-                    if ok:
-                        inc_stat("tasks_completed")
-                        log(f"🎉 اكتمل التحقق من المهمة #{row.get('id')}")
-                    else:
-                        inc_stat("tasks_failed")
-                        log(f"⚠️ لم يكتمل التحقق من المهمة #{row.get('id')}")
-
-                    processed += 1
-                    wait_time = cooldown + random.randint(2, 5)
-                    log(f"⏳ انتظار التهدئة {wait_time}s قبل المهمة التالية...")
-                    time.sleep(wait_time)
-
-                log(f"✅ انتهت الدورة (نُفذ {processed} مهام)؛ راحة {LOOP_IDLE_SECONDS}s")
-                time.sleep(LOOP_IDLE_SECONDS)
-
-            except PlaywrightTimeoutError as exc:
-                log(f"⏳ مهلة تحميل في المتصفح: {exc}")
-                time.sleep(15)
-            except Exception as exc:
-                log(f"❌ خطأ غير متوقع في حلقة المتصفح: {type(exc).__name__}: {exc}")
-                time.sleep(20)
+        except PlaywrightTimeoutError as exc:
+            log(f"⏳ مهلة تحميل في المتصفح: {exc}؛ إعادة تهيئة المتصفح لتفريغ الذاكرة")
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            time.sleep(15)
+        except Exception as exc:
+            log(f"❌ خطأ في حلقة المتصفح: {type(exc).__name__}: {str(exc)[:220]}؛ إعادة تشغيل المتصفح")
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            time.sleep(20)
 
 
 # ============================================================
