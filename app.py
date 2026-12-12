@@ -349,6 +349,18 @@ def switch_to_instagram_filter(pr_page):
         pass
 
 
+def _click_if_visible(page, selectors, timeout_ms=4000):
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=800):
+                loc.click(timeout=timeout_ms)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def click_task_action_and_verify(pr_page, ig_page, row):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
@@ -356,26 +368,34 @@ def click_task_action_and_verify(pr_page, ig_page, row):
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    card = pr_page.locator(f"[data-id='{task_id}'], [data-task-id='{task_id}']").first
-    if card.count() == 0 and target:
-        card = pr_page.locator(f"text={target}").first.locator(
-            "xpath=ancestor::*[self::div or self::article or self::li][1]"
-        )
-
-    if card.count() > 0:
-        start_btn = card.locator("button, a").first
+    # Step 1: Select/open task item in list if needed
+    item = pr_page.locator(f"[data-id='{task_id}'], [data-task-id='{task_id}']").first
+    if item.count() == 0 and target:
+        item = pr_page.locator(f"text={target}").first
+    if item.count() > 0:
         try:
-            with pr_page.context.expect_page(timeout=3500) as popup_info:
-                start_btn.click(timeout=5000)
-            popup = popup_info.value
-            popup.close()
+            if item.is_visible(timeout=1200):
+                item.click(timeout=4000)
+                pr_page.wait_for_timeout(1000)
         except Exception:
-            try:
-                start_btn.click(timeout=5000)
-            except Exception:
-                pass
-        pr_page.wait_for_timeout(1200)
+            pass
 
+    # Step 2: Click "بدء" / "Start" button on task detail panel
+    started = _click_if_visible(
+        pr_page,
+        [
+            "button:has-text('بدء')",
+            "a:has-text('بدء')",
+            "button:has-text('Start')",
+            "a:has-text('Start')",
+        ],
+    )
+    if started:
+        pr_page.wait_for_timeout(1200)
+    else:
+        log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id} (قد تكون غير متاحة أو قيد التنفيذ)")
+
+    # Step 3: Perform action on Instagram
     if action == "follow":
         ok, reason = perform_ig_follow(ig_page, target)
     elif action == "like":
@@ -386,39 +406,58 @@ def click_task_action_and_verify(pr_page, ig_page, row):
 
     if not ok:
         log(f"❌ فشل التنفيذ على إنستغرام للمهمة #{task_id}: {reason}")
+        # Even if IG step didn't run/find button, try clicking "المهمة التالية" so queue moves on
+        next_clicked = _click_if_visible(
+            pr_page,
+            [
+                "button:has-text('المهمة التالية')",
+                "a:has-text('المهمة التالية')",
+                "button:has-text('Next task')",
+                "a:has-text('Next task')",
+            ],
+        )
+        if next_clicked:
+            log("⏭️ تم الضغط على 'المهمة التالية' بعد تعذر تنفيذ المهمة الحالية")
+            pr_page.wait_for_timeout(1200)
         return False
 
     log(f"✅ تم التنفيذ على إنستغرام ({reason})؛ جاري التحقق في PR.SOCIAL...")
     pr_page.wait_for_timeout(VERIFY_WAIT_SECONDS * 1000)
 
-    verified = False
-    if card.count() > 0:
-        check_btn = card.locator(
-            "button:has-text('Check'), button:has-text('Verify'), "
-            "button:has-text('تحقق'), button:has-text('فحص'), button:has-text('تأكيد')"
-        ).first
-        if check_btn.count() > 0:
-            try:
-                check_btn.click(timeout=6000)
-                pr_page.wait_for_timeout(3000)
-                verified = True
-            except Exception as exc:
-                log(f"⚠️ تعذر النقر على زر التحقق للمهمة #{task_id}: {exc}")
+    # Step 4: Click "التحقق من متابعتي" / verify button if present
+    checked = _click_if_visible(
+        pr_page,
+        [
+            "button:has-text('التحقق من متابعتي')",
+            "button:has-text('التحقق')",
+            "button:has-text('تحقق')",
+            "button:has-text('Check')",
+            "button:has-text('Verify')",
+            "a:has-text('التحقق من متابعتي')",
+            "a:has-text('تحقق')",
+        ],
+    )
+    if checked:
+        log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
+        pr_page.wait_for_timeout(2000)
+    else:
+        log(f"ℹ️ زر التحقق غير ظاهر للمهمة #{task_id}؛ البحث عن 'المهمة التالية' مباشرة")
 
-    if not verified:
-        any_check = pr_page.locator(
-            "button:has-text('Check'), button:has-text('Verify'), "
-            "button:has-text('تحقق'), button:has-text('فحص')"
-        ).first
-        if any_check.count() > 0:
-            try:
-                any_check.click(timeout=6000)
-                pr_page.wait_for_timeout(3000)
-                verified = True
-            except Exception:
-                pass
+    # Step 5: Click "المهمة التالية" / next task button if present so UI advances cleanly
+    next_clicked = _click_if_visible(
+        pr_page,
+        [
+            "button:has-text('المهمة التالية')",
+            "a:has-text('المهمة التالية')",
+            "button:has-text('Next task')",
+            "a:has-text('Next task')",
+        ],
+    )
+    if next_clicked:
+        log("⏭️ تم الانتقال عبر زر 'المهمة التالية'")
+        pr_page.wait_for_timeout(1500)
 
-    return verified
+    return bool(checked or next_clicked)
 
 
 def launch_browser(playwright_obj):
