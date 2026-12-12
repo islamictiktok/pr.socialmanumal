@@ -287,17 +287,85 @@ def perform_ig_like(ig_page, target):
         ig_page.wait_for_timeout(random.randint(2500, 4000))
         dismiss_ig_popups(ig_page)
 
+        cur_url = (ig_page.url or "").lower()
+        if "accounts/login" in cur_url or "challenge" in cur_url:
+            return False, f"ig_login_redirect:{ig_page.url}"
+
+        # Wait briefly for post action buttons/SVGs to render
+        try:
+            ig_page.locator(
+                "svg[aria-label='Like'], svg[aria-label='إعجاب'], "
+                "svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب'], "
+                "button:has-text('Like'), button:has-text('إعجاب')"
+            ).first.wait_for(state="attached", timeout=8000)
+        except Exception:
+            pass
+
         unlike_loc = ig_page.locator("svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']")
         if unlike_loc.count() > 0:
             return True, "already_liked"
 
-        like_svg = ig_page.locator("svg[aria-label='Like'], svg[aria-label='إعجاب']").first
-        if like_svg.count() == 0:
-            return False, "like_button_not_found"
+        # Find visible Like icon or Like button across post/reel/article views
+        like_candidates = ig_page.locator(
+            "article svg[aria-label='Like'], article svg[aria-label='إعجاب'], "
+            "main svg[aria-label='Like'], main svg[aria-label='إعجاب'], "
+            "svg[aria-label='Like'], svg[aria-label='إعجاب']"
+        )
+        clicked_like = False
 
-        like_svg.locator("xpath=ancestor::*[@role='button'][1]").click(timeout=8000)
-        ig_page.wait_for_timeout(random.randint(2500, 4000))
-        return True, "liked"
+        for idx in range(min(like_candidates.count(), 10)):
+            svg = like_candidates.nth(idx)
+            try:
+                if not svg.is_visible():
+                    continue
+                btn = svg.locator(
+                    "xpath=ancestor::*[@role='button'][1] | ancestor::button[1]"
+                ).first
+                if btn.count() > 0 and btn.is_visible():
+                    btn.scroll_into_view_if_needed(timeout=3000)
+                    ig_page.wait_for_timeout(300)
+                    btn.click(timeout=8000)
+                    clicked_like = True
+                    break
+            except Exception:
+                continue
+
+        if not clicked_like:
+            # Fallback for button elements with text/aria-label Like / إعجاب
+            txt_btn = ig_page.locator(
+                "article button[aria-label*='Like'], article button[aria-label*='إعجاب'], "
+                "main button[aria-label*='Like'], main button[aria-label*='إعجاب']"
+            ).first
+            if txt_btn.count() > 0 and txt_btn.is_visible():
+                txt_btn.scroll_into_view_if_needed(timeout=3000)
+                txt_btn.click(timeout=8000)
+                clicked_like = True
+
+        if not clicked_like:
+            # Collect page snippet/title to diagnose why like control wasn't found
+            try:
+                title = (ig_page.title() or "").strip()[:50]
+                body_snip = " ".join((ig_page.locator("body").inner_text(timeout=1500) or "").split())[:90]
+            except Exception:
+                title, body_snip = "", ""
+            return False, f"like_button_not_found [url={ig_page.url[:60]} | title={title} | txt={body_snip}]"
+
+        # Wait and verify that state changed to Unlike / إلغاء الإعجاب
+        deadline = time.time() + 10.0
+        confirmed = False
+        while time.time() < deadline:
+            try:
+                if ig_page.locator("svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']").count() > 0:
+                    confirmed = True
+                    break
+            except Exception:
+                pass
+            ig_page.wait_for_timeout(350)
+
+        ig_page.wait_for_timeout(random.randint(1500, 2500))
+        if confirmed:
+            return True, "liked_verified"
+        return False, "like_not_confirmed_after_click"
     except Exception as exc:
         return False, f"ig_like_error: {type(exc).__name__}: {str(exc)[:140]}"
 
@@ -537,11 +605,14 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
     # Select task row via button.trow[data-row="<id>"] or fallback selectors
+    safe_target = target.replace("'", "\\'")
     row_btn = pr_page.locator(
         f"button.trow[data-row='{task_id}'], [data-row='{task_id}'], [data-id='{task_id}'], [data-task-id='{task_id}']"
     ).first
-    if row_btn.count() == 0 and target:
-        row_btn = pr_page.locator(f"button.trow:has-text('{target}'), text={target}").first
+    if row_btn.count() == 0 and safe_target:
+        row_btn = pr_page.locator("button.trow").filter(has_text=target).first
+        if row_btn.count() == 0:
+            row_btn = pr_page.get_by_text(target, exact=False).first
     if row_btn.count() > 0:
         try:
             if row_btn.is_visible(timeout=1000):
