@@ -21,7 +21,7 @@ MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
 DEFAULT_COOLDOWN = max(5, int(os.getenv("DEFAULT_COOLDOWN", "8")))
 VERIFY_WAIT_SECONDS = max(3, int(os.getenv("VERIFY_WAIT_SECONDS", "6")))
-BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
+BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "true").strip().lower() in ("1", "true", "yes")
 
 # ============================================================
 # Runtime State
@@ -129,7 +129,7 @@ def apply_optional_routing(context):
     if not BLOCK_HEAVY_MEDIA:
         return
 
-    blocked_types = {"media", "font"}
+    blocked_types = {"media", "font", "image"}
 
     def _route_handler(route):
         if route.request.resource_type in blocked_types:
@@ -205,16 +205,18 @@ def perform_ig_follow(ig_page, target):
     url = extract_ig_target_url(target)
     if not url:
         return False, "invalid_target"
+    if "/p/" in url or "/reel/" in url or "/reels/" in url:
+        return False, "post_url_instead_of_profile"
 
     try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=35000)
-        ig_page.wait_for_timeout(random.randint(2500, 4000))
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        ig_page.wait_for_timeout(random.randint(900, 1500))
         dismiss_ig_popups(ig_page)
 
         try:
             ig_page.locator(
                 "header button, header [role='button'], main button, main [role='button']"
-            ).first.wait_for(state="visible", timeout=7000)
+            ).first.wait_for(state="visible", timeout=3500)
         except Exception:
             pass
 
@@ -247,9 +249,9 @@ def perform_ig_follow(ig_page, target):
                     continue
 
                 if any(good in label_combined for good in ("follow", "follow back", "متابعة", "رد المتابعة")):
-                    btn.click(timeout=8000)
+                    btn.click(timeout=4000)
                     # Wait until follow state is confirmed on Instagram (e.g. Following / Requested / Following back / تتابع)
-                    deadline = time.time() + 18.0
+                    deadline = time.time() + 8.0
                     confirmed = False
                     while time.time() < deadline:
                         try:
@@ -267,7 +269,7 @@ def perform_ig_follow(ig_page, target):
                     if confirmed:
                         return True, "followed"
                     # Brief settle check if UI updated slightly differently
-                    ig_page.wait_for_timeout(1200)
+                    ig_page.wait_for_timeout(400)
                     return True, "followed"
             except Exception:
                 continue
@@ -283,8 +285,8 @@ def perform_ig_like(ig_page, target):
         return False, "invalid_post_url"
 
     try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=35000)
-        ig_page.wait_for_timeout(random.randint(2500, 4000))
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        ig_page.wait_for_timeout(random.randint(900, 1500))
         dismiss_ig_popups(ig_page)
 
         cur_url = (ig_page.url or "").lower()
@@ -297,7 +299,7 @@ def perform_ig_like(ig_page, target):
                 "svg[aria-label='Like'], svg[aria-label='إعجاب'], "
                 "svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب'], "
                 "button:has-text('Like'), button:has-text('إعجاب')"
-            ).first.wait_for(state="attached", timeout=8000)
+            ).first.wait_for(state="attached", timeout=4000)
         except Exception:
             pass
 
@@ -312,6 +314,7 @@ def perform_ig_like(ig_page, target):
             "svg[aria-label='Like'], svg[aria-label='إعجاب']"
         )
         clicked_like = False
+        active_unlike = None
 
         for idx in range(min(like_candidates.count(), 10)):
             svg = like_candidates.nth(idx)
@@ -324,7 +327,7 @@ def perform_ig_like(ig_page, target):
                 if btn.count() > 0 and btn.is_visible():
                     btn.scroll_into_view_if_needed(timeout=3000)
                     ig_page.wait_for_timeout(300)
-                    btn.click(timeout=8000)
+                    btn.click(timeout=4000)
                     clicked_like = True
                     break
             except Exception:
@@ -338,7 +341,7 @@ def perform_ig_like(ig_page, target):
             ).first
             if txt_btn.count() > 0 and txt_btn.is_visible():
                 txt_btn.scroll_into_view_if_needed(timeout=3000)
-                txt_btn.click(timeout=8000)
+                txt_btn.click(timeout=4000)
                 clicked_like = True
 
         if not clicked_like:
@@ -350,8 +353,8 @@ def perform_ig_like(ig_page, target):
                 title, body_snip = "", ""
             return False, f"like_button_not_found [url={ig_page.url[:60]} | title={title} | txt={body_snip}]"
 
-        # Wait and verify that state changed to Unlike / إلغاء الإعجاب
-        deadline = time.time() + 10.0
+        # Wait and verify that state changed to Unlike / إلغاء الإعجاب or aria-pressed=true
+        deadline = time.time() + 5.0
         confirmed = False
         while time.time() < deadline:
             try:
@@ -362,13 +365,12 @@ def perform_ig_like(ig_page, target):
                 pass
             ig_page.wait_for_timeout(350)
 
-        ig_page.wait_for_timeout(random.randint(1500, 2500))
+        ig_page.wait_for_timeout(random.randint(500, 900))
         if confirmed:
             return True, "liked_verified"
         return False, "like_not_confirmed_after_click"
     except Exception as exc:
         return False, f"ig_like_error: {type(exc).__name__}: {str(exc)[:140]}"
-
 
 # ============================================================
 # PR.SOCIAL Web Tasks Extraction & Execution
@@ -600,9 +602,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    if site_wait_sec > 0:
-        log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع قبل البدء للمهمة #{task_id}...")
-        pr_page.wait_for_timeout(int(site_wait_sec * 1000))
+    # Cooldown is handled once after verification/start rather than blocking before row selection
 
     # Select task row via button.trow[data-row="<id>"] or fallback selectors
     safe_target = target.replace("'", "\\'")
@@ -652,9 +652,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     except Exception:
         pass
 
-    if site_wait_sec > 0:
-        log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع بعد البدء للمهمة #{task_id}...")
-        pr_page.wait_for_timeout(int(site_wait_sec * 1000))
+    pr_page.wait_for_timeout(400)
 
     # Open temporary IG page, wait for follow/like to complete on IG, then close IG page immediately
     ig_ctx = None
@@ -749,7 +747,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log("⏭️ تم الانتقال عبر زر 'المهمة التالية'")
 
     return bool(checked or has_auto_verify_note or next_clicked or ok)
-
 
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
@@ -907,7 +904,6 @@ def worker_loop():
             except Exception:
                 pass
             time.sleep(5)
-
 
 # ============================================================
 # Flask Health & Status Server
