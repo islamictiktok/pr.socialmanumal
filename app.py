@@ -452,7 +452,7 @@ def get_site_wait_seconds(cab, pr_page, default_sec=0):
             for container_key in ("page", "settings", "config", "frame"):
                 sub = cab.get(container_key)
                 if isinstance(sub, dict):
-                    for k in ("cooldown", "wait", "wait_seconds", "delay", "timer", "interval", "check_delay"):
+                    for k in ("cooldown_sec", "cooldown", "wait", "wait_seconds", "delay", "timer", "interval", "check_delay"):
                         val = sub.get(k)
                         if isinstance(val, (int, float)) and val >= 0:
                             return float(val)
@@ -482,8 +482,9 @@ def get_site_wait_seconds(cab, pr_page, default_sec=0):
 def inspect_pr_structure(pr_page, cab=None, label=""):
     """Inspect and log PR.SOCIAL DOM buttons/links/texts and cab-data timing/status fields for smart diagnostics."""
     try:
-        info = pr_page.evaluate("""() => {
-            const btns = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+        info = pr_page.evaluate(r"""() => {
+            const mainRoot = document.querySelector('main, .content, .tasks, #app, #cab') || document.body;
+            const btns = Array.from(mainRoot.querySelectorAll('button, a, [role="button"], [data-action], [onclick]'))
                 .map(el => ({
                     tag: el.tagName.toLowerCase(),
                     text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60),
@@ -491,35 +492,33 @@ def inspect_pr_structure(pr_page, cab=None, label=""):
                     cls: (el.className && typeof el.className === 'string') ? el.className.slice(0, 60) : '',
                     visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
                 }))
-                .filter(x => x.visible && (x.text || x.aria));
+                .filter(x => x.visible && (x.text || x.aria || x.cls));
 
             const cabEl = document.querySelector('script#cab-data');
-            let cabKeys = null;
             let cabSample = null;
             if (cabEl && cabEl.textContent) {
                 try {
                     const parsed = JSON.parse(cabEl.textContent);
-                    cabKeys = Object.keys(parsed || {});
                     const p = parsed.page || {};
                     cabSample = {
-                        pageKeys: Object.keys(p),
-                        settings: parsed.settings || p.settings || null,
-                        listMeta: p.list ? {
-                            total: p.list.total,
-                            count: Array.isArray(p.list.rows) ? p.list.rows.length : 0,
-                            extraKeys: Object.keys(p.list).filter(k => k !== 'rows')
-                        } : null
+                        state: p.state || null,
+                        cooldown_sec: p.cooldown_sec,
+                        attempts_max: p.attempts_max,
+                        used: p.used,
+                        today: p.today,
+                        firstRow: Array.isArray(p.list && p.list.rows) && p.list.rows[0] ? p.list.rows[0] : null
                     };
                 } catch (e) {}
             }
             return {
                 url: location.href,
-                buttons: btns.slice(0, 25),
-                cabKeys,
+                mainTextSnippet: (mainRoot.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 300),
+                buttons: btns.slice(0, 30),
                 cabSample
             };
         }""")
-        log(f"🔎 [فحص الهيكل {label}] الأزرار الظاهرة: {json.dumps(info.get('buttons', []), ensure_ascii=False)}")
+        log(f"🔎 [فحص الهيكل {label}] نص المنطقة الرئيسية: {info.get('mainTextSnippet', '')}")
+        log(f"🔎 [فحص الأزرار {label}] {json.dumps(info.get('buttons', []), ensure_ascii=False)}")
         if info.get("cabSample") is not None:
             log(f"🔎 [فحص cab-data {label}] {json.dumps(info.get('cabSample'), ensure_ascii=False)}")
     except Exception as exc:
