@@ -536,21 +536,27 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع قبل البدء للمهمة #{task_id}...")
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # Select/open task item in list if needed
-    item = pr_page.locator(f"[data-id='{task_id}'], [data-task-id='{task_id}']").first
-    if item.count() == 0 and target:
-        item = pr_page.locator(f"text={target}").first
-    if item.count() > 0:
+    # Select task row via button.trow[data-row="<id>"] or fallback selectors
+    row_btn = pr_page.locator(
+        f"button.trow[data-row='{task_id}'], [data-row='{task_id}'], [data-id='{task_id}'], [data-task-id='{task_id}']"
+    ).first
+    if row_btn.count() == 0 and target:
+        row_btn = pr_page.locator(f"button.trow:has-text('{target}'), text={target}").first
+    if row_btn.count() > 0:
         try:
-            if item.is_visible(timeout=800):
-                item.click(timeout=3000)
+            if row_btn.is_visible(timeout=1000):
+                row_btn.click(timeout=4000)
+                pr_page.wait_for_timeout(600)
+                log(f"🖱️ تم اختيار صف المهمة #{task_id}")
         except Exception:
             pass
 
-    # Click "بدء" / "Start" button on task detail panel
+    # Click start control: button.btn-p[data-go="start"] or text "بدء" / "Start"
     started = _click_if_visible(
         pr_page,
         [
+            "button.btn-p[data-go='start']",
+            "[data-go='start']",
             "button:has-text('بدء')",
             "a:has-text('بدء')",
             "button:has-text('Start')",
@@ -559,53 +565,25 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     )
     if started:
         log(f"✅ تم الضغط على زر 'بدء' للمهمة #{task_id}")
+        pr_page.wait_for_timeout(700)
     else:
         log(f"ℹ️ لم يظهر زر 'بدء' للمهمة #{task_id}")
+
+    # Extract target URL directly from a.qb[data-go="do-open"] if present on the opened task card
+    resolved_target = target
+    try:
+        qb_link = pr_page.locator("a.qb[data-go='do-open'], a[data-go='do-open']").first
+        if qb_link.count() > 0:
+            href_val = (qb_link.get_attribute("href") or "").strip()
+            if href_val:
+                resolved_target = href_val
+                log(f"🔗 تم التقاط رابط الهدف من a.qb[data-go='do-open']: {resolved_target}")
+    except Exception:
+        pass
 
     if site_wait_sec > 0:
         log(f"⏱️ انتظار {site_wait_sec:g} ث حسب الموقع بعد البدء للمهمة #{task_id}...")
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
-
-    # Detect active task bar/card (.act) or verification button even when exact text varies
-    active_act = pr_page.locator("button.act, a.act, [class*='act']").first
-    has_active_act = False
-    act_text = ""
-    try:
-        if active_act.count() > 0 and active_act.is_visible(timeout=800):
-            has_active_act = True
-            act_text = (active_act.inner_text(timeout=800) or "").strip()
-    except Exception:
-        pass
-
-    verify_selectors = [
-        "button:has-text('التحقق من متابعتي')",
-        "button:has-text('التحقق')",
-        "button:has-text('تحقق')",
-        "button:has-text('Check')",
-        "button:has-text('Verify')",
-        "a:has-text('التحقق من متابعتي')",
-        "a:has-text('تحقق')",
-        "button.act",
-        "a.act",
-    ]
-    has_verify = has_active_act or _is_any_visible(pr_page, verify_selectors)
-
-    if not has_verify:
-        log(f"⏭️ لم يتم العثور على زر التحقق أو مهمة نشطة للمهمة #{task_id}؛ الضغط على 'المهمة التالية'")
-        inspect_pr_structure(pr_page, label=f"task#{task_id}")
-        _click_if_visible(
-            pr_page,
-            [
-                "button:has-text('المهمة التالية')",
-                "a:has-text('المهمة التالية')",
-                "button:has-text('Next task')",
-                "a:has-text('Next task')",
-            ],
-        )
-        return False
-
-    if act_text:
-        log(f"🎯 تم رصد المهمة النشطة في الواجهة: {act_text}")
 
     # Open temporary IG page, wait for follow/like to complete on IG, then close IG page immediately
     ig_ctx = None
@@ -626,9 +604,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         ig_page = ig_ctx.new_page()
 
         if action == "follow":
-            ok, reason = perform_ig_follow(ig_page, target)
+            ok, reason = perform_ig_follow(ig_page, resolved_target)
         elif action == "like":
-            ok, reason = perform_ig_like(ig_page, target)
+            ok, reason = perform_ig_like(ig_page, resolved_target)
         else:
             reason = f"unsupported_action:{action}"
     finally:
@@ -640,6 +618,8 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         _click_if_visible(
             pr_page,
             [
+                "button.btn-p[data-go='next']",
+                "[data-go='next']",
                 "button:has-text('المهمة التالية')",
                 "a:has-text('المهمة التالية')",
                 "button:has-text('Next task')",
@@ -652,10 +632,12 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if site_wait_sec > 0:
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # Click verification button (or .act control if it triggers verification)
+    # Click verification button if rendered (or check if site auto-verifies / shows div.next3)
     checked = _click_if_visible(
         pr_page,
         [
+            "[data-go='check']",
+            "[data-go='verify']",
             "button:has-text('التحقق من متابعتي')",
             "button:has-text('التحقق')",
             "button:has-text('تحقق')",
@@ -668,13 +650,24 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         ],
     )
     if checked:
-        log(f"🔘 تم الضغط على زر التحقق/المتابعة للمهمة #{task_id}")
+        log(f"🔘 تم الضغط على زر التحقق للمهمة #{task_id}")
         pr_page.wait_for_timeout(1500)
 
-    # Click "المهمة التالية" / next task button if present
+    has_auto_verify_note = False
+    try:
+        next3 = pr_page.locator("div.next3").first
+        if next3.count() > 0 and next3.is_visible(timeout=800):
+            has_auto_verify_note = True
+            log("ℹ️ تم رصد إشعار المراجعة التلقائية (div.next3)؛ لا حاجة لزر تحقق يدوي")
+    except Exception:
+        pass
+
+    # Click "المهمة التالية" via button.btn-p[data-go="next"] if present
     next_clicked = _click_if_visible(
         pr_page,
         [
+            "button.btn-p[data-go='next']",
+            "[data-go='next']",
             "button:has-text('المهمة التالية')",
             "a:has-text('المهمة التالية')",
             "button:has-text('Next task')",
@@ -684,7 +677,8 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if next_clicked:
         log("⏭️ تم الانتقال عبر زر 'المهمة التالية'")
 
-    return bool(checked or next_clicked or ok)
+    return bool(checked or has_auto_verify_note or next_clicked or ok)
+
 
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
@@ -842,6 +836,7 @@ def worker_loop():
             except Exception:
                 pass
             time.sleep(5)
+
 
 # ============================================================
 # Flask Health & Status Server
