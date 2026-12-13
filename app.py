@@ -48,10 +48,9 @@ stats_lock = threading.RLock()
 worker_lock = threading.Lock()
 worker_started = False
 
-# تتبع المهام
-recently_attempted = {}   # task_id -> timestamp
-missing_rows = {}         # task_id -> timestamp
-last_seen_row_ids = set() # لكشف البيانات القديمة
+recently_attempted = {}
+missing_rows = {}
+last_seen_row_ids = set()
 
 
 def log(msg):
@@ -531,16 +530,13 @@ def dump_cab_diagnostics(cab, label=""):
     log(f"🔬 [{label}] state={state} cooldown={cooldown}s attempts_max={attempts_max}")
     log(f"🔬 [{label}] used={used} today={today}")
 
-    # معلومات rows
     rows = extract_rows(cab)
     if rows:
-        # breakdown حسب platform:action
         breakdown = {}
         for r in rows:
             k = f"{r.get('platform')}:{r.get('action')}"
             breakdown[k] = breakdown.get(k, 0) + 1
         log(f"🔬 [{label}] rows={len(rows)} breakdown={breakdown}")
-        # عينة من أول مهمة
         try:
             log(f"🔬 [{label}] first_row={json.dumps(rows[0], ensure_ascii=False)[:200]}")
         except Exception:
@@ -561,7 +557,6 @@ def dump_cab_diagnostics(cab, label=""):
         except Exception:
             pass
 
-    # خزّن آخر dump في STATS
     with stats_lock:
         STATS["last_cab_dump"] = {
             "state": state,
@@ -679,7 +674,7 @@ def get_site_wait_seconds(cab, pr_page, default_sec=0):
 
 
 def _row_exists(pr_page, task_id, target):
-    """فحص سريع: هل الصف موجود في DOM؟"""
+    """فحص سريع: هل الصف موجود في DOM؟ (بدون reload)"""
     try:
         loc = pr_page.locator(
             f"button.trow[data-row='{task_id}'], [data-row='{task_id}'], "
@@ -719,20 +714,11 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             log(f"⏭️ تخطي #{task_id} (حاولنا منذ {int(elapsed)}s)")
             return None
 
-    # هل الصف موجود؟ (تحقق قبل إهدار cooldown)
+    # ✅ فحص سريع: هل الصف موجود؟ (بدون reload — الحلقة الرئيسية مسؤولة عن التحديث)
     if not _row_exists(pr_page, task_id, target):
-        # قد تكون البيانات قديمة - جرب reload سريع
-        log(f"🔄 صف #{task_id} غير موجود - reload سريع...")
-        try:
-            pr_page.reload(wait_until="domcontentloaded", timeout=25000)
-            pr_page.wait_for_timeout(2500)
-        except Exception:
-            pass
-
-        if not _row_exists(pr_page, task_id, target):
-            log(f"⏭️ صف #{task_id} اختفى نهائياً - تخطي")
-            missing_rows[task_id] = now
-            return None
+        log(f"⏭️ صف #{task_id} غير موجود حالياً (ربما سُحب) - تخطي")
+        missing_rows[task_id] = now
+        return None
 
     recently_attempted[task_id] = now
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
@@ -753,7 +739,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         row_btn = pr_page.get_by_text(target, exact=False).first
 
     if row_btn.count() == 0:
-        log(f"⏭️ صف #{task_id} غير موجود بعد cooldown - تخطي")
+        log(f"⏭️ صف #{task_id} اختفى بعد cooldown - تخطي")
         return None
 
     try:
@@ -832,7 +818,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⚠️ action غير مدعوم: {action} (تخطي)")
         return None
 
-    # تنفيذ
+    # تنفيذ على Instagram
     ig_ctx = None
     ig_page = None
     ok = False
@@ -1061,7 +1047,6 @@ def worker_loop():
                         if consecutive_empty == 1:
                             dump_cab_diagnostics(cab, "empty")
                         log(f"☕ لا مهام IG ({consecutive_empty} مرة متتالية)؛ انتظار {LOOP_IDLE_SECONDS}s")
-                        # reload قسري لضمان بيانات حديثة
                         try:
                             pr_page.reload(wait_until="domcontentloaded", timeout=25000)
                             pr_page.wait_for_timeout(3000)
@@ -1079,30 +1064,79 @@ def worker_loop():
                         breakdown[k] = breakdown.get(k, 0) + 1
                     log(f"📋 مهام IG: {len(ig_rows)} من إجمالي {len(rows)} | الكل: {breakdown}")
 
-                    site_wait_sec = get_site_wait_seconds(cab, pr_page, default_sec=0.0)
+                    # ═══════════════════════════════════════════════════════
+                    # ✅ تنفيذ ذكي: اقرأ cab-data حديثة قبل كل مهمة
+                    # ═══════════════════════════════════════════════════════
+                    processed = 0
+                    consecutive_skips = 0
 
-                    # 9. تنفيذ
-                    for row in ig_rows[:MAX_TASKS_PER_CYCLE]:
+                    while processed < MAX_TASKS_PER_CYCLE:
                         if page_has_break_message(pr_page):
                             log("☕ استراحة وسط الدورة")
                             break
 
+                        # اقرأ cab-data جديدة قبل كل مهمة
+                        fresh_cab = read_cab_data(pr_page)
+                        if not fresh_cab:
+                            log("⚠️ cab-data اختفت — إيقاف الدورة")
+                            break
+
+                        fresh_rows = extract_rows(fresh_cab)
+                        fresh_ig = [
+                            r for r in fresh_rows
+                            if r.get("platform") == "instagram"
+                            and r.get("action") in ("follow", "like")
+                        ]
+
+                        if not fresh_ig:
+                            log(f"☕ لا مهام جديدة بعد {processed} مهمة — نهاية الدورة")
+                            break
+
+                        # اختر أول مهمة لم نحاولها مؤخراً
+                        next_row = None
+                        for r in fresh_ig:
+                            tid = r.get("id")
+                            if tid and tid in recently_attempted:
+                                if time.time() - recently_attempted[tid] < RETRY_COOLDOWN_SEC:
+                                    continue
+                            next_row = r
+                            break
+
+                        if not next_row:
+                            log(f"⏸️ كل المهام ({len(fresh_ig)}) حاولناها خلال {RETRY_COOLDOWN_SEC}s — انتظار")
+                            break
+
+                        # تحديث site_wait_sec من cab الجديدة
+                        site_wait_sec = get_site_wait_seconds(fresh_cab, pr_page, default_sec=0.0)
+
                         result = click_task_action_and_verify(
-                            pr_page, browser, ig_cookies, row,
+                            pr_page, browser, ig_cookies, next_row,
                             site_wait_sec=site_wait_sec,
                         )
+
                         if result is None:
                             inc_stat("tasks_skipped")
+                            consecutive_skips += 1
+                            if consecutive_skips >= 3:
+                                log(f"⏸️ {consecutive_skips} تخطيات متتالية — المهام تُسحب بسرعة. انتظار قصير.")
+                                time.sleep(10)
+                                consecutive_skips = 0
                         elif result:
                             inc_stat("tasks_completed")
-                            log(f"🎉 اكتملت #{row.get('id')}")
+                            log(f"🎉 اكتملت #{next_row.get('id')}")
+                            consecutive_skips = 0
                         else:
                             inc_stat("tasks_failed")
-                            log(f"⚠️ فشلت #{row.get('id')}")
+                            log(f"⚠️ فشلت #{next_row.get('id')}")
+                            consecutive_skips = 0
 
-                    # 10. reload بعد الدورة
+                        processed += 1
+
+                    log(f"📊 الدورة انتهت: عالجنا {processed} مهمة")
+
+                    # reload خفيف في نهاية الدورة
                     if not page_has_break_message(pr_page):
-                        fresh_cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
+                        fresh_cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
                         if fresh_cab:
                             cab = fresh_cab
                             last_reload_time = time.time()
