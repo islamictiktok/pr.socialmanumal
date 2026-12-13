@@ -20,12 +20,13 @@ IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
-DEFAULT_COOLDOWN = max(5, int(os.getenv("DEFAULT_COOLDOWN", "8")))
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
-RETRY_COOLDOWN_SEC = max(60, int(os.getenv("RETRY_COOLDOWN_SEC", "120")))
+RETRY_COOLDOWN_SEC = max(60, int(os.getenv("RETRY_COOLDOWN_SEC", "180")))
 MISSING_ROW_COOLDOWN_SEC = max(120, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "600")))
 RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
+VERIFY_BUTTON_WAIT_SEC = max(2, int(os.getenv("VERIFY_BUTTON_WAIT_SEC", "6")))
+MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "2")))
 
 # ============================================================
 # Runtime State
@@ -37,6 +38,7 @@ STATS = {
     "tasks_completed": 0,
     "tasks_failed": 0,
     "tasks_skipped": 0,
+    "tasks_no_verify_button": 0,
     "last_log": "Initializing...",
     "started_at": None,
     "last_cab_dump": None,
@@ -50,8 +52,11 @@ stats_lock = threading.RLock()
 worker_lock = threading.Lock()
 worker_started = False
 
-recently_attempted = {}
-missing_rows = {}
+# تتبع المهام
+recently_attempted = {}      # task_id -> timestamp
+missing_rows = {}            # task_id -> timestamp
+task_attempts = {}           # task_id -> int
+completed_task_ids = set()   # task_ids that succeeded — never retry
 
 
 def log(msg):
@@ -165,9 +170,9 @@ def dismiss_ig_popups(ig_page):
     for sel in popup_selectors:
         try:
             loc = ig_page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=600):
+            if loc.count() > 0 and loc.is_visible(timeout=500):
                 loc.click(timeout=1500)
-                ig_page.wait_for_timeout(300)
+                ig_page.wait_for_timeout(250)
         except Exception:
             pass
 
@@ -312,12 +317,12 @@ def perform_ig_like(ig_page, target, task_id=""):
         url = url + "/"
 
     try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=25000)
         try:
-            ig_page.wait_for_selector("article, section", timeout=10000)
+            ig_page.wait_for_selector("article, section", timeout=8000)
         except Exception:
             pass
-        ig_page.wait_for_timeout(random.randint(1800, 2500))
+        ig_page.wait_for_timeout(random.randint(1400, 1900))
         dismiss_ig_popups(ig_page)
 
         health = _ig_page_health_check(ig_page, task_id)
@@ -338,11 +343,11 @@ def perform_ig_like(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, "click_failed")
             return False, "click_failed"
 
-        deadline = time.time() + 6.0
+        deadline = time.time() + 5.0
         while time.time() < deadline:
             if _get_main_post_like_state(ig_page) == 'liked':
                 return True, "liked_verified"
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(350)
 
         final = _get_main_post_like_state(ig_page)
         return False, f"like_not_confirmed (state={final})"
@@ -357,12 +362,12 @@ def perform_ig_follow(ig_page, target, task_id=""):
         return False, "invalid_target"
 
     try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=25000)
         try:
-            ig_page.wait_for_selector("header, main, article, [role='main']", timeout=8000)
+            ig_page.wait_for_selector("header, main, article, [role='main']", timeout=7000)
         except Exception:
             pass
-        ig_page.wait_for_timeout(random.randint(1800, 2500))
+        ig_page.wait_for_timeout(random.randint(1400, 1900))
         dismiss_ig_popups(ig_page)
 
         health = _ig_page_health_check(ig_page, task_id)
@@ -370,6 +375,7 @@ def perform_ig_follow(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
+        # ✅ فحص سريع: already following?
         already_selectors = [
             "button:has-text('Following')",
             "button:has-text('Requested')",
@@ -381,7 +387,7 @@ def perform_ig_follow(ig_page, target, task_id=""):
         for sel in already_selectors:
             try:
                 loc = ig_page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible(timeout=400):
+                if loc.count() > 0 and loc.is_visible(timeout=300):
                     return True, "already_following"
             except Exception:
                 continue
@@ -412,34 +418,15 @@ def perform_ig_follow(ig_page, target, task_id=""):
             clicked = False
 
         if not clicked:
-            follow_selectors = [
-                "button:has-text('Follow')",
-                "button:has-text('متابعة')",
-                "div[role='button']:has-text('Follow')",
-                "div[role='button']:has-text('متابعة')",
-            ]
-            blocked_words = (
-                "following", "requested", "unfollow", "message",
-                "مراسلة", "تتابع", "إلغاء", "طلب",
-            )
-            for sel in follow_selectors:
+            for sel in ["button:has-text('Follow')", "button:has-text('متابعة')"]:
                 try:
                     candidates = ig_page.locator(sel)
-                    for i in range(min(candidates.count(), 6)):
+                    for i in range(min(candidates.count(), 4)):
                         btn = candidates.nth(i)
                         try:
-                            if not btn.is_visible(timeout=250):
+                            if not btn.is_visible(timeout=200):
                                 continue
-                            txt = (btn.inner_text(timeout=400) or "").strip().lower()
-                            aria = (btn.get_attribute("aria-label") or "").strip().lower()
-                            combined = f"{txt} {aria}"
-                            if any(b in combined for b in blocked_words):
-                                continue
-                            if not any(g in combined for g in (
-                                "follow", "متابعة", "follow back"
-                            )):
-                                continue
-                            btn.scroll_into_view_if_needed(timeout=2000)
+                            btn.scroll_into_view_if_needed(timeout=1500)
                             btn.click(timeout=5000)
                             clicked = True
                             break
@@ -454,16 +441,17 @@ def perform_ig_follow(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, "follow_button_not_found")
             return False, "follow_button_not_found"
 
-        deadline = time.time() + 12.0
+        # انتظار تأكيد (10s)
+        deadline = time.time() + 10.0
         while time.time() < deadline:
             for sel in already_selectors:
                 try:
                     loc = ig_page.locator(sel).first
-                    if loc.count() > 0 and loc.is_visible(timeout=300):
+                    if loc.count() > 0 and loc.is_visible(timeout=250):
                         return True, "followed"
                 except Exception:
                     continue
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(350)
 
         return False, "follow_not_confirmed"
     except Exception as exc:
@@ -526,16 +514,10 @@ def dump_cab_diagnostics(cab, label=""):
             k = f"{r.get('platform')}:{r.get('action')}"
             breakdown[k] = breakdown.get(k, 0) + 1
         log(f"🔬 [{label}] rows={len(rows)} breakdown={breakdown}")
-    else:
-        log(f"🔬 [{label}] rows فارغة - page keys={list(page.keys()) if isinstance(page, dict) else '?'}")
-
     with stats_lock:
         STATS["last_cab_dump"] = {
-            "state": state,
-            "cooldown": cooldown,
-            "used": used,
-            "today": today,
-            "rows_count": len(rows),
+            "state": state, "cooldown": cooldown, "used": used,
+            "today": today, "rows_count": len(rows),
         }
         STATS["last_cab_dump_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -550,8 +532,7 @@ def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
             if cab and isinstance(cab, dict):
                 last_cab = cab
                 if wait_for_rows:
-                    rows = extract_rows(cab)
-                    if rows:
+                    if extract_rows(cab):
                         break
                 else:
                     break
@@ -583,7 +564,7 @@ def page_has_break_message(pr_page):
         "limit reached", "الحد المسموح", "مهامك اليومية",
     )
     try:
-        body_txt = (pr_page.locator("body").inner_text(timeout=2000) or "").lower()
+        body_txt = (pr_page.locator("body").inner_text(timeout=1500) or "").lower()
         return any(phrase in body_txt for phrase in break_phrases)
     except Exception:
         return False
@@ -606,12 +587,62 @@ def _click_if_visible(page, selectors, timeout_ms=4000):
     for sel in selectors:
         try:
             loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=800):
+            if loc.count() > 0 and loc.is_visible(timeout=600):
                 loc.click(timeout=timeout_ms)
                 return True
         except Exception:
             continue
     return False
+
+
+def _verify_button_visible(page):
+    """فحص هل زر التحقق ظاهر (بدون انتظار)"""
+    selectors = [
+        "[data-go='check']", "[data-go='verify']",
+        "[data-go='do-check']", "[data-go='do-verify']",
+        "button:has-text('التحقق من متابعتي')",
+        "button:has-text('التحقق')",
+        "button:has-text('تحقق')",
+        "button:has-text('Check')",
+        "button:has-text('Verify')",
+        "button.act",
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=250):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _next_button_visible(page):
+    """فحص هل زر التالي ظاهر (auto-verify محتمل)"""
+    selectors = [
+        "button.btn-p[data-go='next']", "[data-go='next']",
+        "button:has-text('المهمة التالية')",
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible(timeout=250):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _wait_for_task_state(page, timeout=VERIFY_BUTTON_WAIT_SEC):
+    """انتظار حالة المهمة: 'verify' | 'next' | 'none'"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _verify_button_visible(page):
+            return 'verify'
+        if _next_button_visible(page):
+            return 'next'
+        page.wait_for_timeout(300)
+    return 'none'
 
 
 def get_site_wait_seconds(cab, pr_page, default_sec=0):
@@ -627,22 +658,10 @@ def get_site_wait_seconds(cab, pr_page, default_sec=0):
                             return float(val)
     except Exception:
         pass
-
-    try:
-        txt = pr_page.locator("body").inner_text(timeout=1200) or ""
-        m = re.search(
-            r"(?:انتظر|انتظار|wait|cooldown|بعد)\s*(\d{1,2})\s*(?:ث|s|sec)",
-            txt, re.IGNORECASE,
-        )
-        if m:
-            return float(m.group(1))
-    except Exception:
-        pass
     return float(default_sec)
 
 
 def _row_exists(pr_page, task_id, target):
-    """فحص سريع: هل الصف موجود في DOM؟"""
     try:
         loc = pr_page.locator(
             f"button.trow[data-row='{task_id}'], [data-row='{task_id}'], "
@@ -654,32 +673,16 @@ def _row_exists(pr_page, task_id, target):
             loc = pr_page.locator("button.trow").filter(has_text=target).first
             if loc.count() > 0:
                 return True
-        # ✅ فحص إضافي: هل المهمة مفتوحة في اللوحة (بعد "التالي")؟
-        # لو "بدء" أو "التالي" ظاهر، نحن في وضع المهمة ولسنا في القائمة
-        try:
-            if target:
-                body_text = pr_page.locator("main, .content, .tasks, #cab").first.inner_text(timeout=800) or ""
-                if target in body_text:
-                    # تحقق من وجود زر بدء/التالي (يعني في وضع المهمة)
-                    start_or_next = pr_page.locator(
-                        "button.btn-p[data-go='start'], [data-go='start'], "
-                        "button.btn-p[data-go='next'], [data-go='next']"
-                    ).first
-                    if start_or_next.count() > 0 and start_or_next.is_visible(timeout=300):
-                        return True
-        except Exception:
-            pass
         return False
     except Exception:
         return False
 
 
 def _is_task_in_panel(pr_page, target):
-    """فحص هل المهمة معروضة في لوحة المهمة (بعد auto-advance)"""
     if not target:
         return False
     try:
-        body_text = pr_page.locator("main, .content, .tasks, #cab").first.inner_text(timeout=1000) or ""
+        body_text = pr_page.locator("main, .content, .tasks, #cab").first.inner_text(timeout=800) or ""
         return target in body_text
     except Exception:
         return False
@@ -691,45 +694,60 @@ def _is_task_in_panel(pr_page, target):
 def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
     """
     Returns:
-        True  = success
-        False = failed
-        None  = skipped (not counted)
+        True  = success (task executed & verified)
+        False = failed (IG error)
+        None  = skipped (no verify button / missing row / blacklisted)
     """
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
-
     now = time.time()
 
+    # ✅ Blacklist: completed tasks never retried
+    if task_id in completed_task_ids:
+        log(f"⏭️ تخطي #{task_id} (نُفذت بنجاح سابقاً)")
+        return None
+
+    # ✅ Max attempts per task
+    attempts = task_attempts.get(task_id, 0)
+    if attempts >= MAX_ATTEMPTS_PER_TASK:
+        log(f"⏭️ تخطي #{task_id} نهائياً (بلغ {attempts} محاولات)")
+        completed_task_ids.add(task_id)  # blacklist
+        return None
+
+    # ✅ Recently attempted cooldown
     if task_id in recently_attempted:
         elapsed = now - recently_attempted[task_id]
         if elapsed < RETRY_COOLDOWN_SEC:
             log(f"⏭️ تخطي #{task_id} (حاولنا منذ {int(elapsed)}s)")
             return None
 
-    # ✅ فحص الصف
+    # ✅ Missing rows longer cooldown
+    if task_id in missing_rows:
+        elapsed = now - missing_rows[task_id]
+        if elapsed < MISSING_ROW_COOLDOWN_SEC:
+            log(f"⏭️ تخطي #{task_id} (صف مفقود منذ {int(elapsed)}s)")
+            return None
+
+    # ✅ فحص الصف أو اللوحة
     row_exists = _row_exists(pr_page, task_id, target)
     in_panel = _is_task_in_panel(pr_page, target) if target else False
 
     if not row_exists and not in_panel:
-        # ═══════════════════════════════════════════════════════
-        # 🔴 الإصلاح الجوهري: أضف إلى recently_attempted فوراً
-        # لمنع الحلقة اللانهائية
-        # ═══════════════════════════════════════════════════════
-        log(f"⏭️ صف #{task_id} غير موجود (مسحوب أو stale) - تخطي")
+        log(f"⏭️ صف #{task_id} غير موجود (مسحوب) - تخطي")
         missing_rows[task_id] = now
-        recently_attempted[task_id] = now  # ✅ هذا يمنع التكرار
+        recently_attempted[task_id] = now
         return None
 
     recently_attempted[task_id] = now
-    log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
+    task_attempts[task_id] = attempts + 1
+    log(f"▶️ بدء المهمة #{task_id} | {action} | {target} (محاولة {attempts+1}/{MAX_ATTEMPTS_PER_TASK})")
 
-    # cooldown
     if site_wait_sec > 0:
         log(f"⏱️ cooldown {site_wait_sec:g}s")
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # اختيار الصف — إلا لو المهمة بالفعل في اللوحة
+    # اختيار الصف
     if row_exists:
         row_btn = pr_page.locator(
             f"button.trow[data-row='{task_id}'], [data-row='{task_id}'], "
@@ -737,21 +755,16 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         ).first
         if row_btn.count() == 0 and target:
             row_btn = pr_page.locator("button.trow").filter(has_text=target).first
-        if row_btn.count() == 0 and target:
-            row_btn = pr_page.get_by_text(target, exact=False).first
-
         if row_btn.count() > 0:
             try:
-                if row_btn.is_visible(timeout=1000):
+                if row_btn.is_visible(timeout=800):
                     row_btn.click(timeout=4000)
-                    pr_page.wait_for_timeout(500)
+                    pr_page.wait_for_timeout(400)
             except Exception:
                 pass
-    else:
-        log(f"ℹ️ المهمة #{task_id} بالفعل في اللوحة (auto-advanced)")
 
     # زر بدء
-    started = _click_if_visible(
+    _click_if_visible(
         pr_page,
         [
             "button.btn-p[data-go='start']",
@@ -761,16 +774,42 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             "button:has-text('Start')",
         ],
     )
-    if started:
-        log(f"✅ بدء #{task_id}")
-        pr_page.wait_for_timeout(500)
+    pr_page.wait_for_timeout(400)
+
+    # ═══════════════════════════════════════════════════════════════
+    # ✅ USER REQUEST: فحص زر التحقق BEFORE Instagram
+    # ═══════════════════════════════════════════════════════════════
+    if action in ("follow", "like"):
+        state = _wait_for_task_state(pr_page, timeout=VERIFY_BUTTON_WAIT_SEC)
+
+        if state == 'none':
+            log(f"⏭️ لا زر تحقق ولا تالي بعد {VERIFY_BUTTON_WAIT_SEC}s لـ #{task_id} - تخطي (لم يُفتح Instagram)")
+            inc_stat("tasks_no_verify_button")
+            missing_rows[task_id] = time.time()
+            _click_if_visible(pr_page, [
+                "button.btn-p[data-go='next']", "[data-go='next']",
+                "button:has-text('المهمة التالية')",
+            ])
+            return None
+
+        if state == 'next':
+            log(f"ℹ️ زر التالي ظهر (auto-complete / لا زر تحقق) - تخطي Instagram لـ #{task_id}")
+            completed_task_ids.add(task_id)
+            _click_if_visible(pr_page, [
+                "button.btn-p[data-go='next']", "[data-go='next']",
+                "button:has-text('المهمة التالية')",
+            ])
+            return None
+
+        # state == 'verify' → المتابعة
+        log(f"✓ زر التحقق موجود لـ #{task_id} - المتابعة إلى Instagram")
 
     # تحديد target
     resolved_target = target
 
     if action == "follow":
         if not target.startswith("@"):
-            log(f"⚠️ هدف المتابعة غير صالح: '{target}'")
+            log(f"⚠️ هدف غير صالح: '{target}'")
             _click_if_visible(pr_page, [
                 "button.btn-p[data-go='next']", "[data-go='next']",
                 "button:has-text('المهمة التالية')",
@@ -799,12 +838,11 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
                 ])
                 return False
             resolved_target = href_val
-            log(f"🔗 do-open: {resolved_target}")
         except Exception as exc:
             log(f"⚠️ فشل قراءة do-open: {exc}")
             return False
     else:
-        log(f"⚠️ action غير مدعوم: {action} (تخطي)")
+        log(f"⚠️ action غير مدعوم: {action}")
         return None
 
     # تنفيذ Instagram
@@ -837,86 +875,54 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     log(f"🔒 إغلاق تبويب IG لـ #{task_id}")
 
     if not ok:
-        log(f"❌ فشل #{task_id}: {reason}")
+        log(f"❌ فشل IG #{task_id}: {reason}")
         _click_if_visible(pr_page, [
             "button.btn-p[data-go='next']", "[data-go='next']",
             "button:has-text('المهمة التالية')",
-            "a:has-text('المهمة التالية')",
         ])
         return False
 
-    log(f"✅ IG أكد ({reason})؛ التحقق...")
+    log(f"✅ IG أكد ({reason})؛ الضغط على التحقق...")
 
-    # ═══════════════════════════════════════════════════════════
-    # ✅ بحث محسّن عن زر التحقق — انتظر حتى 5 ثواني
-    # ═══════════════════════════════════════════════════════════
-    check_selectors = [
-        "[data-go='check']",
-        "[data-go='verify']",
-        "[data-go='do-check']",
-        "[data-go='do-verify']",
+    # الضغط على زر التحقق
+    checked = _click_if_visible(pr_page, [
+        "[data-go='check']", "[data-go='verify']",
+        "[data-go='do-check']", "[data-go='do-verify']",
         "button:has-text('التحقق من متابعتي')",
-        "button:has-text('التحقق من الإعجاب')",
         "button:has-text('التحقق')",
         "button:has-text('تحقق')",
-        "button:has-text('تأكيد')",
-        "button:has-text('تم')",
-        "button:has-text('أكملت')",
         "button:has-text('Check')",
         "button:has-text('Verify')",
-        "button:has-text('Confirm')",
         "button.act",
-        "a.act",
-    ]
-
-    checked = False
-    check_deadline = time.time() + 5.0
-    while time.time() < check_deadline:
-        if _click_if_visible(pr_page, check_selectors, timeout_ms=2000):
-            checked = True
-            break
-        # هل ظهر "التالي" قبل زر التحقق؟ (auto-verify)
-        next_visible = False
-        try:
-            nxt = pr_page.locator("button.btn-p[data-go='next'], [data-go='next']").first
-            if nxt.count() > 0 and nxt.is_visible(timeout=500):
-                next_visible = True
-        except Exception:
-            pass
-        if next_visible:
-            break
-        pr_page.wait_for_timeout(400)
+    ], timeout_ms=3000)
 
     if checked:
         log(f"🔘 تحقق #{task_id}")
-        pr_page.wait_for_timeout(2500)
-    else:
-        log(f"ℹ️ زر التحقق لم يظهر لـ #{task_id} (auto-verify محتمل)")
+        pr_page.wait_for_timeout(2000)
 
-    # زر التالي
+    # التالي
     next_clicked = _click_if_visible(pr_page, [
-        "button.btn-p[data-go='next']",
-        "[data-go='next']",
+        "button.btn-p[data-go='next']", "[data-go='next']",
         "button:has-text('المهمة التالية')",
-        "a:has-text('المهمة التالية')",
     ])
     if next_clicked:
         log(f"⏭️ التالي بعد #{task_id}")
 
-    return bool(checked or next_clicked)
+    # ✅ إذا نجحنا، أضف للقائمة السوداء
+    if checked or next_clicked:
+        completed_task_ids.add(task_id)
+        return True
+
+    return False
 
 
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
         headless=HEADLESS,
         args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--mute-audio",
-            "--no-first-run",
+            "--no-sandbox", "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage", "--disable-gpu",
+            "--disable-extensions", "--mute-audio", "--no-first-run",
             "--disable-blink-features=AutomationControlled",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
@@ -999,10 +1005,8 @@ def worker_loop():
                 log("🚀 بدء الحلقة")
                 last_reload_time = time.time()
 
-                # ============ الحلقة الداخلية ============
                 while True:
                     cab = read_cab_data(pr_page)
-
                     need_reload = (
                         not cab
                         or not extract_rows(cab)
@@ -1010,25 +1014,20 @@ def worker_loop():
                     )
 
                     if need_reload:
-                        log("🔄 إعادة تحميل...")
                         fresh_cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
                         if fresh_cab:
                             cab = fresh_cab
                             last_reload_time = time.time()
-                        elif not cab:
-                            cab = fresh_cab
 
                     if not cab:
-                        log("⚠️ لا cab-data - إعادة المحاولة")
+                        log("⚠️ لا cab-data")
                         time.sleep(15)
                         continue
 
                     page_data = cab.get("page", {}) if isinstance(cab.get("page"), dict) else {}
                     state = page_data.get("state", "")
 
-                    # ═══════════════════════════════════════════════════════
-                    # ✅ تتبع الرصيد — هل المهام تُسجل؟
-                    # ═══════════════════════════════════════════════════════
+                    # تتبع الرصيد
                     today = page_data.get("today", {}) if isinstance(page_data.get("today"), dict) else {}
                     current_sum = today.get("sum", 0) if isinstance(today.get("sum"), (int, float)) else 0
                     current_tasks = today.get("tasks", 0) if isinstance(today.get("tasks"), (int, float)) else 0
@@ -1038,16 +1037,17 @@ def worker_loop():
                         STATS["today_tasks"] = current_tasks
 
                     if current_sum > last_today_sum or current_tasks > last_today_tasks:
-                        delta = current_tasks - last_today_tasks
+                        delta_t = current_tasks - last_today_tasks
                         if last_today_tasks > 0 or last_today_sum > 0:
-                            log(f"💰 تقدم مسجل: ${current_sum:.4f} / {current_tasks} مهمة (+{delta})")
+                            log(f"💰 تقدم مسجل: ${current_sum:.4f} / {current_tasks} مهمة (+{delta_t})")
                         last_today_sum = current_sum
                         last_today_tasks = current_tasks
                         completed_since_check = 0
                     elif completed_since_check > 0:
                         with stats_lock:
                             STATS["uncredited_warning"] += 1
-                        log(f"⚠️ {completed_since_check} مهمة اكتملت لكن today.tasks لم يزد — قد لا يرفض PR.SOCIAL التحقق")
+                        log(f"⚠️ {completed_since_check} مهمة اكتملت لكن today.tasks لم يزد")
+                        completed_since_check = 0  # reset to avoid spam
 
                     if state and state not in ("ok", "idle", ""):
                         log(f"🚫 state={state} - انتظار {RATE_LIMIT_WAIT_SEC}s")
@@ -1057,7 +1057,6 @@ def worker_loop():
 
                     if page_has_break_message(pr_page):
                         log(f"☕ استراحة؛ انتظار {LOOP_IDLE_SECONDS}s")
-                        dump_cab_diagnostics(cab, "break")
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
 
@@ -1075,7 +1074,7 @@ def worker_loop():
                         log(f"☕ لا مهام IG ({consecutive_empty})؛ انتظار {LOOP_IDLE_SECONDS}s")
                         try:
                             pr_page.reload(wait_until="domcontentloaded", timeout=25000)
-                            pr_page.wait_for_timeout(3000)
+                            pr_page.wait_for_timeout(2500)
                             last_reload_time = time.time()
                         except Exception:
                             pass
@@ -1099,7 +1098,7 @@ def worker_loop():
 
                         fresh_cab = read_cab_data(pr_page)
                         if not fresh_cab:
-                            log("⚠️ cab-data اختفت — إيقاف الدورة")
+                            log("⚠️ cab-data اختفت - إيقاف الدورة")
                             break
 
                         fresh_rows = extract_rows(fresh_cab)
@@ -1113,27 +1112,28 @@ def worker_loop():
                             log(f"☕ لا مهام جديدة بعد {processed} مهمة")
                             break
 
-                        # ═══════════════════════════════════════════════════
-                        # ✅ اختيار مهمة: تجاوز recently_attempted و missing_rows
-                        # ═══════════════════════════════════════════════════
+                        # اختيار مهمة
                         next_row = None
                         for r in fresh_ig:
                             tid = r.get("id")
                             if not tid:
                                 continue
-                            # تجاوز المحاولات الحديثة
+                            if tid in completed_task_ids:
+                                continue
                             if tid in recently_attempted:
                                 if time.time() - recently_attempted[tid] < RETRY_COOLDOWN_SEC:
                                     continue
-                            # تجاوز الصفوف المفقودة (cooldown أطول)
                             if tid in missing_rows:
                                 if time.time() - missing_rows[tid] < MISSING_ROW_COOLDOWN_SEC:
                                     continue
+                            if task_attempts.get(tid, 0) >= MAX_ATTEMPTS_PER_TASK:
+                                completed_task_ids.add(tid)
+                                continue
                             next_row = r
                             break
 
                         if not next_row:
-                            log(f"⏸️ كل المهام ({len(fresh_ig)}) تمت محاولتها — reload")
+                            log(f"⏸️ كل المهام ({len(fresh_ig)}) حاولناها - reload")
                             break
 
                         site_wait_sec = get_site_wait_seconds(fresh_cab, pr_page, default_sec=0.0)
@@ -1147,7 +1147,7 @@ def worker_loop():
                             inc_stat("tasks_skipped")
                             consecutive_skips += 1
                             if consecutive_skips >= 3:
-                                log(f"⏸️ {consecutive_skips} تخطيات متتالية — reload قسري")
+                                log(f"⏸️ {consecutive_skips} تخطيات - reload قسري")
                                 reload_cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
                                 if reload_cab:
                                     cab = reload_cab
@@ -1166,7 +1166,7 @@ def worker_loop():
 
                         processed += 1
 
-                    log(f"📊 الدورة: {processed} مهمة")
+                    log(f"📊 الدورة: {processed} مهمة | مكتمل={get_stats()['tasks_completed']} فشل={get_stats()['tasks_failed']} تخطي={get_stats()['tasks_skipped']} بلا زر تحقق={get_stats()['tasks_no_verify_button']}")
 
                     if not page_has_break_message(pr_page):
                         fresh_cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
@@ -1229,6 +1229,7 @@ def health():
         "tasks_completed": s.get("tasks_completed"),
         "tasks_failed": s.get("tasks_failed"),
         "tasks_skipped": s.get("tasks_skipped"),
+        "tasks_no_verify_button": s.get("tasks_no_verify_button"),
         "today_sum": s.get("today_sum"),
         "today_tasks": s.get("today_tasks"),
     })
@@ -1243,6 +1244,8 @@ def debug():
         "last_log": s.get("last_log"),
         "recently_attempted_count": len(recently_attempted),
         "missing_rows_count": len(missing_rows),
+        "completed_task_ids_count": len(completed_task_ids),
+        "task_attempts_sample": dict(list(task_attempts.items())[:10]),
         "today_sum": s.get("today_sum"),
         "today_tasks": s.get("today_tasks"),
         "uncredited_warning": s.get("uncredited_warning"),
