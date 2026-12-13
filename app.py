@@ -22,10 +22,10 @@ MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
 DEFAULT_COOLDOWN = max(5, int(os.getenv("DEFAULT_COOLDOWN", "8")))
 VERIFY_WAIT_SECONDS = max(3, int(os.getenv("VERIFY_WAIT_SECONDS", "6")))
-
-# ✅ افتراضي false (مثل الأصل) — حجب الوسائط على PR.SOCIAL يكسر cab-data
-# عند تفعيله، يُطبق فقط على سياق إنستجرام ويحجب فيديو/صوت فقط (لا صور ولا خطوط)
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
+
+# ✅ منع إعادة محاولة نفس المهمة خلال هذه المدة
+RETRY_COOLDOWN_SEC = max(60, int(os.getenv("RETRY_COOLDOWN_SEC", "120")))
 
 # ============================================================
 # Runtime State
@@ -43,6 +43,9 @@ STATS = {
 stats_lock = threading.RLock()
 worker_lock = threading.Lock()
 worker_started = False
+
+# ✅ تتبع المهام التي حاولناها مؤخراً لتجنب التكرار
+recently_attempted = {}
 
 
 def log(msg):
@@ -121,14 +124,12 @@ def parse_cookies(raw_json, default_domain):
 
 
 # ============================================================
-# Routing — فقط للفيديو/الصوت، وأبداً لا يُطبق على PR.SOCIAL
+# Routing
 # ============================================================
 def apply_optional_routing(context):
     if not BLOCK_HEAVY_MEDIA:
         return
 
-    # ✅ فقط media (فيديو/صوت) — لا صور ولا خطوط
-    # حجب الصور/الخطوط قد يكسر React apps (Instagram/PR.SOCIAL)
     blocked_types = {"media"}
 
     def _route_handler(route):
@@ -199,7 +200,6 @@ def verify_ig_session(ig_page):
 
 
 def _ig_diagnose(ig_page, task_id, reason):
-    """جمع معلومات تشخيصية عند فشل إنستغرام"""
     try:
         title = (ig_page.title() or "")[:60]
     except Exception:
@@ -209,11 +209,10 @@ def _ig_diagnose(ig_page, task_id, reason):
     except Exception:
         body = ""
     log(f"🔬 [تشخيص #{task_id}] reason={reason} | url={ig_page.url[:80]} | title={title}")
-    log(f"🔬 [تشخيص #{task_id}] body_snippet={body}")
+    log(f"🔬 [تشخيص #{task_id}] body={body}")
 
 
 def _ig_page_health_check(ig_page, task_id):
-    """فحص هل إنستغرام عرض صفحة تحقق/تسجيل دخول/خطأ"""
     cur_url = (ig_page.url or "").lower()
     if "accounts/login" in cur_url:
         return "ig_not_logged_in"
@@ -234,6 +233,166 @@ def _ig_page_health_check(ig_page, task_id):
     return None
 
 
+# ═══════════════════════════════════════════════════════════════
+# ✅ دوال LIKE الجديدة — مُقيّدة على البوست/الريل الرئيسي فقط
+# ═══════════════════════════════════════════════════════════════
+def _get_main_post_like_state(ig_page):
+    """
+    حالة الإعجاب للبوست الرئيسي فقط.
+    Returns: 'liked' | 'unliked' | 'unknown'
+    """
+    try:
+        return ig_page.evaluate(r"""
+            () => {
+                // نحاول article أولاً (صفحات /p/)
+                let container = document.querySelector('article');
+                
+                // لو مش موجود، نستخدم section (ريلز)
+                if (!container) {
+                    const sections = document.querySelectorAll('section');
+                    // نأخذ أول section ظاهر وكبير
+                    for (const s of sections) {
+                        const rect = s.getBoundingClientRect();
+                        if (rect.width > 200 && rect.height > 200) {
+                            container = s;
+                            break;
+                        }
+                    }
+                }
+                
+                if (!container) return 'no_container';
+                
+                // ✅ لايك موجود = معجب مسبقاً (بحث في نطاق الحاوية فقط)
+                const unlikes = container.querySelectorAll(
+                    "svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']"
+                );
+                for (const el of unlikes) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) return 'liked';
+                }
+                
+                // زر Like موجود = لم يُعجب بعد
+                const likes = container.querySelectorAll(
+                    "svg[aria-label='Like'], svg[aria-label='إعجاب']"
+                );
+                for (const el of likes) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) return 'unliked';
+                }
+                
+                return 'unknown';
+            }
+        """)
+    except Exception:
+        return 'unknown'
+
+
+def _click_main_post_like(ig_page):
+    """ينقر زر الإعجاب للبوست/الريل الرئيسي فقط — لا يلمس الاقتراحات."""
+    try:
+        return ig_page.evaluate(r"""
+            () => {
+                let container = document.querySelector('article');
+                if (!container) {
+                    const sections = document.querySelectorAll('section');
+                    for (const s of sections) {
+                        const rect = s.getBoundingClientRect();
+                        if (rect.width > 200 && rect.height > 200) {
+                            container = s;
+                            break;
+                        }
+                    }
+                }
+                if (!container) return false;
+                
+                const likes = container.querySelectorAll(
+                    "svg[aria-label='Like'], svg[aria-label='إعجاب']"
+                );
+                for (const svg of likes) {
+                    const rect = svg.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    
+                    // نبحث عن الزر الحاوي
+                    let btn = svg.closest("button, div[role='button'], [role='button']");
+                    if (!btn) btn = svg.parentElement;
+                    if (!btn) continue;
+                    
+                    try {
+                        btn.scrollIntoView({block: 'center'});
+                        btn.click();
+                        return true;
+                    } catch (e) {
+                        continue;
+                    }
+                }
+                return false;
+            }
+        """)
+    except Exception:
+        return False
+
+
+def perform_ig_like(ig_page, target, task_id=""):
+    url = extract_ig_target_url(target)
+    if not url:
+        return False, "invalid_post_url"
+
+    # تطبيع الـ URL (إضافة / في النهاية إن لم تكن)
+    if not url.endswith("/"):
+        url = url + "/"
+
+    try:
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        # انتظار تحميل article الرئيسي
+        try:
+            ig_page.wait_for_selector("article, section", timeout=10000)
+        except Exception:
+            pass
+
+        ig_page.wait_for_timeout(random.randint(1800, 2500))
+        dismiss_ig_popups(ig_page)
+
+        # فحص الصحة
+        health = _ig_page_health_check(ig_page, task_id)
+        if health:
+            _ig_diagnose(ig_page, task_id, health)
+            return False, health
+
+        # ✅ قراءة حالة الإعجاب للبوست الرئيسي فقط
+        state = _get_main_post_like_state(ig_page)
+        log(f"📊 [#{task_id}] حالة الإعجاب الأولية: {state}")
+
+        if state == 'liked':
+            return True, "already_liked"
+        if state != 'unliked':
+            _ig_diagnose(ig_page, task_id, f"like_state_{state}")
+            return False, f"like_button_not_found (state={state})"
+
+        # ✅ النقر على زر Like للبوست الرئيسي فقط
+        if not _click_main_post_like(ig_page):
+            _ig_diagnose(ig_page, task_id, "click_failed")
+            return False, "click_failed"
+
+        log(f"👆 [#{task_id}] تم النقر على Like، جاري التحقق...")
+
+        # ✅ التحقق من تغير الحالة على نفس البوست
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            new_state = _get_main_post_like_state(ig_page)
+            if new_state == 'liked':
+                return True, "liked_verified"
+            ig_page.wait_for_timeout(400)
+
+        final_state = _get_main_post_like_state(ig_page)
+        _ig_diagnose(ig_page, task_id, f"like_not_confirmed (state={final_state})")
+        return False, f"like_not_confirmed (state={final_state})"
+
+    except Exception as exc:
+        _ig_diagnose(ig_page, task_id, f"ig_like_error:{type(exc).__name__}")
+        return False, f"ig_like_error: {type(exc).__name__}: {str(exc)[:140]}"
+
+
 def perform_ig_follow(ig_page, target, task_id=""):
     url = extract_ig_target_url(target)
     if not url:
@@ -242,7 +401,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
     try:
         ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
-        # انتظار هيكل الصفحة (header profile)
         try:
             ig_page.wait_for_selector(
                 "header, main, article, [role='main']",
@@ -254,13 +412,11 @@ def perform_ig_follow(ig_page, target, task_id=""):
         ig_page.wait_for_timeout(random.randint(1800, 2500))
         dismiss_ig_popups(ig_page)
 
-        # ✅ فحص الصحة أولاً
         health = _ig_page_health_check(ig_page, task_id)
         if health:
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
-        # عناصر "متابع بالفعل"
         already_selectors = [
             "button:has-text('Following')",
             "button:has-text('Requested')",
@@ -277,7 +433,7 @@ def perform_ig_follow(ig_page, target, task_id=""):
             except Exception:
                 continue
 
-        # ✅ محاولة عبر JS (أقوى من Selectors)
+        # نقر عبر JS
         clicked = False
         try:
             clicked = ig_page.evaluate(r"""
@@ -292,16 +448,13 @@ def perform_ig_follow(ig_page, target, task_id=""):
                         if (blocked.some(b => combined.includes(b))) continue;
                         if (!(combined.includes('follow') || combined.includes('متابعة')
                               || combined.includes('follow back'))) continue;
-                        // لازم يكون ظاهر
                         const rect = btn.getBoundingClientRect();
                         if (rect.width === 0 || rect.height === 0) continue;
                         try {
                             btn.scrollIntoView({block: 'center'});
                             btn.click();
                             return true;
-                        } catch (e) {
-                            continue;
-                        }
+                        } catch (e) {}
                     }
                     return false;
                 }
@@ -309,14 +462,12 @@ def perform_ig_follow(ig_page, target, task_id=""):
         except Exception:
             clicked = False
 
-        # Fallback: Playwright locators
         if not clicked:
             follow_selectors = [
                 "button:has-text('Follow')",
                 "button:has-text('متابعة')",
                 "div[role='button']:has-text('Follow')",
                 "div[role='button']:has-text('متابعة')",
-                "button[aria-label*='Follow']:not([aria-label*='Following'])",
             ]
             blocked_words = (
                 "following", "requested", "unfollow", "message",
@@ -355,143 +506,28 @@ def perform_ig_follow(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, "follow_button_not_found")
             return False, "follow_button_not_found"
 
-        # تأكيد سريع (5s)
-        deadline = time.time() + 5.0
+        # ✅ انتظار أطول (12s) — الفولو يحتاج وقت ليسجل سيرفر-سايد
+        deadline = time.time() + 12.0
         while time.time() < deadline:
-            try:
-                for sel in already_selectors:
+            for sel in already_selectors:
+                try:
                     loc = ig_page.locator(sel).first
                     if loc.count() > 0 and loc.is_visible(timeout=300):
                         return True, "followed"
-            except Exception:
-                pass
-            ig_page.wait_for_timeout(250)
+                except Exception:
+                    continue
+            ig_page.wait_for_timeout(400)
 
-        return True, "follow_clicked"  # optimistic
+        # لم يتأكد خلال 12s
+        _ig_diagnose(ig_page, task_id, "follow_not_confirmed")
+        return False, "follow_not_confirmed"
     except Exception as exc:
         _ig_diagnose(ig_page, task_id, f"ig_follow_error:{type(exc).__name__}")
         return False, f"ig_follow_error: {type(exc).__name__}: {str(exc)[:140]}"
 
 
-def perform_ig_like(ig_page, target, task_id=""):
-    url = extract_ig_target_url(target)
-    if not url:
-        return False, "invalid_post_url"
-
-    try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
-
-        try:
-            ig_page.wait_for_selector("main, article, [role='main']", timeout=8000)
-        except Exception:
-            pass
-
-        ig_page.wait_for_timeout(random.randint(1800, 2500))
-        dismiss_ig_popups(ig_page)
-
-        health = _ig_page_health_check(ig_page, task_id)
-        if health:
-            _ig_diagnose(ig_page, task_id, health)
-            return False, health
-
-        # معجب بالفعل؟
-        unlike_loc = ig_page.locator(
-            "svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']"
-        )
-        if unlike_loc.count() > 0:
-            try:
-                if unlike_loc.first.is_visible(timeout=500):
-                    return True, "already_liked"
-            except Exception:
-                pass
-
-        # محاولة JS
-        clicked = False
-        try:
-            clicked = ig_page.evaluate(r"""
-                () => {
-                    const svgs = document.querySelectorAll(
-                        "svg[aria-label='Like'], svg[aria-label='إعجاب']"
-                    );
-                    for (const svg of svgs) {
-                        const rect = svg.getBoundingClientRect();
-                        if (rect.width === 0 || rect.height === 0) continue;
-                        let parent = svg.closest("button, div[role='button'], [role='button']");
-                        if (!parent) continue;
-                        try {
-                            parent.scrollIntoView({block: 'center'});
-                            parent.click();
-                            return true;
-                        } catch (e) {}
-                    }
-                    return false;
-                }
-            """)
-        except Exception:
-            clicked = False
-
-        # Fallback
-        if not clicked:
-            like_selectors = [
-                "article svg[aria-label='Like']",
-                "article svg[aria-label='إعجاب']",
-                "main svg[aria-label='Like']",
-                "main svg[aria-label='إعجاب']",
-                "button[aria-label*='Like']:not([aria-label*='Unlike'])",
-            ]
-            for sel in like_selectors:
-                try:
-                    candidates = ig_page.locator(sel)
-                    n = min(candidates.count(), 6)
-                    for i in range(n):
-                        el = candidates.nth(i)
-                        try:
-                            if not el.is_visible(timeout=300):
-                                continue
-                            if el.evaluate("e => e.tagName.toLowerCase()") == "svg":
-                                parent = el.locator(
-                                    "xpath=ancestor::*[@role='button'][1] | ancestor::button[1]"
-                                ).first
-                                if parent.count() > 0 and parent.is_visible():
-                                    parent.scroll_into_view_if_needed(timeout=1500)
-                                    parent.click(timeout=5000)
-                                    clicked = True
-                                    break
-                            else:
-                                el.scroll_into_view_if_needed(timeout=1500)
-                                el.click(timeout=5000)
-                                clicked = True
-                                break
-                        except Exception:
-                            continue
-                    if clicked:
-                        break
-                except Exception:
-                    continue
-
-        if not clicked:
-            _ig_diagnose(ig_page, task_id, "like_button_not_found")
-            return False, "like_button_not_found"
-
-        deadline = time.time() + 4.0
-        while time.time() < deadline:
-            try:
-                if ig_page.locator(
-                    "svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']"
-                ).count() > 0:
-                    return True, "liked_verified"
-            except Exception:
-                pass
-            ig_page.wait_for_timeout(300)
-
-        return True, "like_clicked"
-    except Exception as exc:
-        _ig_diagnose(ig_page, task_id, f"ig_like_error:{type(exc).__name__}")
-        return False, f"ig_like_error: {type(exc).__name__}: {str(exc)[:140]}"
-
-
 # ============================================================
-# PR.SOCIAL Extraction
+# PR.SOCIAL
 # ============================================================
 def read_cab_data(pr_page):
     try:
@@ -507,15 +543,21 @@ def read_cab_data(pr_page):
 
 
 def _detect_landing_page(pr_page):
-    """كشف إذا PR.SOCIAL أعاد صفحة تسويق بدلاً من المهام"""
     try:
         title = (pr_page.title() or "").strip()
     except Exception:
         title = ""
-    # صفحة المهام يكون عنوانها فيه Tasks/المهام، الصفحة التسويقية فيها "Earn"
     if "Earn from Social Media" in title or "اربح من" in title:
         return True
     return False
+
+
+def _detect_502(pr_page):
+    try:
+        title = (pr_page.title() or "").lower()
+        return "502" in title or "bad gateway" in title
+    except Exception:
+        return False
 
 
 def open_pr_tasks(pr_page, max_attempts=12, delay=1000):
@@ -530,9 +572,11 @@ def open_pr_tasks(pr_page, max_attempts=12, delay=1000):
             pr_page.wait_for_timeout(delay)
 
         if not cab:
-            # ✅ كشف الصفحة التسويقية = جلسة/تقييد
+            if _detect_502(pr_page):
+                log("🌐 PR.SOCIAL 502 Bad Gateway — انتظار مطول")
+                return None
             if _detect_landing_page(pr_page):
-                log("⚠️ PR.SOCIAL أعاد الصفحة التسويقية — الجلسة منتهية أو الحساب مقيد")
+                log("⚠️ PR.SOCIAL أعاد الصفحة التسويقية — الجلسة منتهية")
                 set_stat("pr_logged_in", False)
                 return None
             try:
@@ -544,7 +588,7 @@ def open_pr_tasks(pr_page, max_attempts=12, delay=1000):
 
         frame = cab.get("frame") if isinstance(cab.get("frame"), dict) else {}
         if frame.get("ok") is False:
-            log(f"❌ جلسة PR.SOCIAL غير صالحة ({pr_page.url})")
+            log(f"❌ جلسة PR.SOCIAL غير صالحة")
             set_stat("pr_logged_in", False)
             return None
 
@@ -641,16 +685,31 @@ def get_site_wait_seconds(cab, pr_page, default_sec=0):
 
 
 # ============================================================
-# Core task execution
+# Core Task Execution
 # ============================================================
 def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
+    """
+    Returns:
+        True  = تم التنفيذ بنجاح
+        False = فشل
+        None  = تم التخطي (لا يُحسب في الإحصائيات)
+    """
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
 
+    # ✅ تخطي المهام التي حاولناها مؤخراً
+    now = time.time()
+    if task_id in recently_attempted:
+        elapsed = now - recently_attempted[task_id]
+        if elapsed < RETRY_COOLDOWN_SEC:
+            log(f"⏭️ تخطي #{task_id} (حاولنا منذ {int(elapsed)}s)")
+            return None
+    recently_attempted[task_id] = now
+
     log(f"▶️ بدء المهمة #{task_id} | {action} | {target}")
 
-    # cooldown مرة واحدة فقط
+    # cooldown
     if site_wait_sec > 0:
         log(f"⏱️ cooldown {site_wait_sec:g}s قبل المهمة #{task_id}")
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
@@ -677,7 +736,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     except Exception:
         pass
 
-    # بدء
     started = _click_if_visible(
         pr_page,
         [
@@ -692,14 +750,12 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"✅ بدء المهمة #{task_id}")
         pr_page.wait_for_timeout(500)
 
-    # ============================================================
-    # تحديد target صحيح
-    # ============================================================
+    # تحديد target
     resolved_target = target
 
     if action == "follow":
         if not target.startswith("@"):
-            log(f"⚠️ هدف المتابعة غير صالح (لازم @username): '{target}' — تخطي")
+            log(f"⚠️ هدف المتابعة غير صالح: '{target}' — تخطي")
             _click_if_visible(
                 pr_page,
                 [
@@ -712,7 +768,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         resolved_target = target
 
     elif action == "like":
-        # لازم do-open href
         try:
             qb_link = pr_page.locator(
                 "a.qb[data-go='do-open'], a[data-go='do-open']"
@@ -750,7 +805,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⚠️ action غير مدعوم: {action}")
         return False
 
-    # تنفيذ على إنستجرام
+    # تنفيذ على Instagram
     ig_ctx = None
     ig_page = None
     ok = False
@@ -766,7 +821,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
         )
-        # ✅ routing مسموح هنا فقط (ويحجب فيديو/صوت فقط عند تفعيل BLOCK_HEAVY_MEDIA)
         apply_optional_routing(ig_ctx)
         ig_ctx.add_cookies(ig_cookies)
         ig_page = ig_ctx.new_page()
@@ -795,7 +849,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
     log(f"✅ إنستجرام أكد ({reason})؛ التحقق في PR.SOCIAL...")
 
-    # تحقق
     checked = _click_if_visible(
         pr_page,
         [
@@ -811,7 +864,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     )
     if checked:
         log(f"🔘 ضغط تحقق للمهمة #{task_id}")
-        pr_page.wait_for_timeout(1500)
+        pr_page.wait_for_timeout(2000)
 
     next_clicked = _click_if_visible(
         pr_page,
@@ -825,7 +878,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if next_clicked:
         log(f"⏭️ التالي بعد #{task_id}")
 
-    return bool(checked or next_clicked or ok)
+    return bool(checked or next_clicked)
 
 
 def launch_browser(playwright_obj):
@@ -868,7 +921,7 @@ def worker_loop():
             with sync_playwright() as p:
                 browser = launch_browser(p)
 
-                # سياق PR.SOCIAL — بدون أي حجب (حرج لظهور cab-data)
+                # سياق PR.SOCIAL — بدون أي حجب
                 ctx = browser.new_context(
                     viewport={"width": 1280, "height": 800},
                     locale="ar",
@@ -878,11 +931,11 @@ def worker_loop():
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
-                # ⚠️ لا نستدعي apply_optional_routing هنا إطلاقاً
+                # ⚠️ لا نستخدم apply_optional_routing هنا
                 ctx.add_cookies(pr_cookies)
                 pr_page = ctx.new_page()
 
-                # فحص جلسة IG مرة واحدة فقط
+                # فحص جلسة IG
                 set_stat("status", "verifying_sessions")
                 ig_ctx_check = None
                 ig_page_check = None
@@ -919,7 +972,6 @@ def worker_loop():
 
                 # ============ الحلقة الداخلية ============
                 while True:
-                    # اقرأ cab-data بدون navigation
                     current_cab = (
                         read_cab_data(pr_page)
                         if PR_TASKS_URL.split("?")[0] in (pr_page.url or "")
@@ -928,16 +980,18 @@ def worker_loop():
                     if current_cab and isinstance(current_cab, dict):
                         cab = current_cab
                     else:
-                        # حاول تحميل الصفحة (بدون إعادة تشغيل المتصفح)
                         cab = open_pr_tasks(pr_page)
                         if not cab:
-                            # ✅ لا نغلق المتصفح — نحاول مجدداً بعد انتظار
+                            # ✅ معالجة 502
+                            if _detect_502(pr_page):
+                                log("🌐 502 Bad Gateway — انتظار 30s")
+                                time.sleep(30)
+                                continue
                             if _detect_landing_page(pr_page):
-                                log("🛑 الجلسة منتهية/مقيدة — إعادة تشغيل المتصفح")
-                                break  # للخروج من الحلقة الداخلية وإعادة التشغيل
-                            log(f"⏸️ تعذر cab-data — إعادة المحاولة بعد 15s")
+                                log("🛑 الجلسة منتهية — إعادة تشغيل المتصفح")
+                                break
+                            log("⏸️ تعذر cab-data — إعادة المحاولة بعد 15s")
                             time.sleep(15)
-                            # حاول reload قبل الاستسلام
                             try:
                                 pr_page.reload(wait_until="domcontentloaded", timeout=30000)
                                 pr_page.wait_for_timeout(3000)
@@ -946,7 +1000,7 @@ def worker_loop():
                             continue
 
                     if page_has_break_message(pr_page):
-                        log(f"☕ استراحة من الموقع؛ انتظار {LOOP_IDLE_SECONDS}s")
+                        log(f"☕ استراحة؛ انتظار {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
 
@@ -960,7 +1014,7 @@ def worker_loop():
                     ]
 
                     if not ig_rows:
-                        log(f"☕ لا توجد مهام إنستجرام؛ انتظار {LOOP_IDLE_SECONDS}s")
+                        log(f"☕ لا مهام إنستجرام؛ انتظار {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
 
@@ -968,32 +1022,33 @@ def worker_loop():
 
                     site_wait_sec = get_site_wait_seconds(cab, pr_page, default_sec=0.0)
 
-                    # تنفيذ المهام
                     for row in ig_rows[:MAX_TASKS_PER_CYCLE]:
                         if page_has_break_message(pr_page):
-                            log("☕ استراحة وسط الدورة — توقف")
+                            log("☕ استراحة وسط الدورة")
                             break
 
-                        ok = click_task_action_and_verify(
+                        result = click_task_action_and_verify(
                             pr_page, browser, ig_cookies, row,
                             site_wait_sec=site_wait_sec,
                         )
-                        if ok:
+                        if result is None:
+                            # تم التخطي
+                            continue
+                        elif result:
                             inc_stat("tasks_completed")
                             log(f"🎉 اكتملت #{row.get('id')}")
                         else:
                             inc_stat("tasks_failed")
                             log(f"⚠️ فشلت #{row.get('id')}")
 
-                    # إعادة تحميل مرة واحدة بعد الدورة
                     if not page_has_break_message(pr_page):
                         cab = open_pr_tasks(pr_page)
                     else:
-                        log(f"☕ استراحة بعد الدورة؛ انتظار {LOOP_IDLE_SECONDS}s")
+                        log(f"☕ استراحة بعد الدورة")
                         time.sleep(LOOP_IDLE_SECONDS)
 
         except PlaywrightTimeoutError as exc:
-            log(f"⏳ مهلة في المتصفح: {exc}؛ إعادة التهيئة")
+            log(f"⏳ مهلة: {exc}")
             try:
                 if browser:
                     browser.close()
@@ -1001,7 +1056,7 @@ def worker_loop():
                 pass
             time.sleep(5)
         except Exception as exc:
-            log(f"❌ خطأ في الحلقة: {type(exc).__name__}: {str(exc)[:220]}")
+            log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:220]}")
             try:
                 if browser:
                     browser.close()
@@ -1011,7 +1066,7 @@ def worker_loop():
 
 
 # ============================================================
-# Flask Server
+# Flask
 # ============================================================
 app = Flask(__name__)
 
