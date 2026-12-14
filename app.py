@@ -20,7 +20,7 @@ IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "6")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
-BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "true").strip().lower() in ("1", "true", "yes")
+BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
 # ✅ NEW: التحقق من الاستمرارية (يضيف ~2-3s لكل مهمة لكن يضمن 100% دقة)
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
@@ -133,10 +133,9 @@ def parse_cookies(raw_json, default_domain):
 def apply_optional_routing(context):
     if not BLOCK_HEAVY_MEDIA:
         return
-    blocked_types = {"media", "image", "font"}
     def _route_handler(route):
         try:
-            if route.request.resource_type in blocked_types:
+            if route.request.resource_type == "media":
                 route.abort()
             else:
                 route.continue_()
@@ -224,7 +223,8 @@ def verify_ig_session(ig_page):
         log("✅ جلسة إنستغرام صالحة")
         set_stat("ig_logged_in", True)
         return True
-    except Exception:
+    except Exception as exc:
+        log(f"⚠️ خطأ فحص جلسة إنستغرام: {type(exc).__name__}")
         set_stat("ig_logged_in", False)
         return False
 
@@ -1064,7 +1064,7 @@ def _close_temp_ig(ig_ctx, ig_page):
 
 def _create_ig_context(browser, ig_cookies):
     ig_ctx = browser.new_context(
-        viewport={"width": 1280, "height": 800},
+        viewport={"width": 800, "height": 600},
         locale="en-US",
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1368,20 +1368,31 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
 
 def launch_browser(playwright_obj):
-    return playwright_obj.chromium.launch(
-        headless=HEADLESS,
-        args=[
-            "--no-sandbox", "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage", "--disable-gpu",
-            "--disable-extensions", "--mute-audio", "--no-first-run",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-ipc-flooding-protection",
-            "--js-flags=--max-old-space-size=256",
-        ],
-    )
+    lite_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--no-first-run",
+        "--disable-blink-features=AutomationControlled",
+        "--js-flags=--max-old-space-size=192",
+    ]
+    for channel in ("chromium-headless-shell", None):
+        try:
+            if channel:
+                return playwright_obj.chromium.launch(
+                    channel=channel,
+                    headless=HEADLESS,
+                    args=lite_args,
+                )
+            return playwright_obj.chromium.launch(
+                headless=HEADLESS,
+                args=lite_args,
+            )
+        except Exception:
+            if channel is None:
+                raise
+            continue
 
 
 # ============================================================
@@ -1412,7 +1423,7 @@ def worker_loop():
                 browser = launch_browser(p)
 
                 ctx = browser.new_context(
-                    viewport={"width": 1280, "height": 800},
+                    viewport={"width": 800, "height": 600},
                     locale="ar",
                     user_agent=(
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
