@@ -18,9 +18,9 @@ PR_COOKIES_RAW = os.getenv("PR_COOKIES_JSON", "[]")
 IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
+MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "6")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
-BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
+BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "true").strip().lower() in ("1", "true", "yes")
 
 # ✅ NEW: التحقق من الاستمرارية (يضيف ~2-3s لكل مهمة لكن يضمن 100% دقة)
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
@@ -133,9 +133,10 @@ def parse_cookies(raw_json, default_domain):
 def apply_optional_routing(context):
     if not BLOCK_HEAVY_MEDIA:
         return
+    blocked_types = {"media", "image", "font"}
     def _route_handler(route):
         try:
-            if route.request.resource_type == "media":
+            if route.request.resource_type in blocked_types:
                 route.abort()
             else:
                 route.continue_()
@@ -1061,7 +1062,7 @@ def _close_temp_ig(ig_ctx, ig_page):
         pass
 
 
-def _create_ig_session(browser, ig_cookies):
+def _create_ig_context(browser, ig_cookies):
     ig_ctx = browser.new_context(
         viewport={"width": 1280, "height": 800},
         locale="en-US",
@@ -1073,8 +1074,7 @@ def _create_ig_session(browser, ig_cookies):
     )
     apply_optional_routing(ig_ctx)
     ig_ctx.add_cookies(ig_cookies)
-    ig_page = ig_ctx.new_page()
-    return ig_ctx, ig_page
+    return ig_ctx
 
 
 def _click_if_visible(page, selectors, timeout_ms=4000):
@@ -1142,7 +1142,7 @@ def _is_task_in_panel(pr_page, target):
 # ═══════════════════════════════════════════════════════════════
 # ✅ CORE — منطق صحيح: follow يستخدم target مباشرة
 # ═══════════════════════════════════════════════════════════════
-def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0, ig_session=None):
+def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0, ig_ctx=None):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -1274,15 +1274,11 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         return None
 
     # STEP 5: execute
-    owns_session = ig_session is None
-    if owns_session:
-        ig_ctx, ig_page = _create_ig_session(browser, ig_cookies)
-    else:
-        ig_ctx, ig_page = ig_session
-        if ig_page is None or ig_page.is_closed():
-            ig_page = ig_ctx.new_page()
-            ig_session[1] = ig_page
+    owns_ctx = ig_ctx is None
+    if owns_ctx:
+        ig_ctx = _create_ig_context(browser, ig_cookies)
 
+    ig_page = ig_ctx.new_page()
     ok = False
     reason = "unknown"
 
@@ -1292,8 +1288,17 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         elif action == "like":
             ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
     finally:
-        if owns_session:
-            _close_temp_ig(ig_ctx, ig_page)
+        try:
+            if ig_page and not ig_page.is_closed():
+                ig_page.close()
+        except Exception:
+            pass
+        if owns_ctx:
+            try:
+                if ig_ctx:
+                    ig_ctx.close()
+            except Exception:
+                pass
 
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
@@ -1374,7 +1379,7 @@ def launch_browser(playwright_obj):
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
             "--disable-ipc-flooding-protection",
-            "--js-flags=--max-old-space-size=384",
+            "--js-flags=--max-old-space-size=256",
         ],
     )
 
@@ -1401,7 +1406,7 @@ def worker_loop():
 
     while True:
         browser = None
-        ig_session = [None, None]
+        ig_ctx = None
         try:
             with sync_playwright() as p:
                 browser = launch_browser(p)
@@ -1415,23 +1420,33 @@ def worker_loop():
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
+                apply_optional_routing(ctx)
                 ctx.add_cookies(pr_cookies)
                 pr_page = ctx.new_page()
 
                 set_stat("status", "verifying_sessions")
-                ig_ctx_check, ig_page_check = _create_ig_session(browser, ig_cookies)
-                if not verify_ig_session(ig_page_check):
-                    set_stat("status", "ig_session_invalid")
-                    _close_temp_ig(ig_ctx_check, ig_page_check)
-                    browser.close()
-                    time.sleep(LOOP_IDLE_SECONDS)
-                    continue
-                ig_session = [ig_ctx_check, ig_page_check]
+                ig_ctx = _create_ig_context(browser, ig_cookies)
+                ig_page_check = ig_ctx.new_page()
+                try:
+                    if not verify_ig_session(ig_page_check):
+                        set_stat("status", "ig_session_invalid")
+                        _close_temp_ig(ig_ctx, ig_page_check)
+                        ig_ctx = None
+                        browser.close()
+                        time.sleep(LOOP_IDLE_SECONDS)
+                        continue
+                finally:
+                    try:
+                        if ig_page_check and not ig_page_check.is_closed():
+                            ig_page_check.close()
+                    except Exception:
+                        pass
 
                 cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
                 if not cab:
                     set_stat("status", "pr_session_invalid")
-                    _close_temp_ig(ig_session[0], ig_session[1])
+                    _close_temp_ig(ig_ctx, None)
+                    ig_ctx = None
                     browser.close()
                     time.sleep(LOOP_IDLE_SECONDS)
                     continue
@@ -1595,7 +1610,7 @@ def worker_loop():
                         result = click_task_action_and_verify(
                             pr_page, browser, ig_cookies, next_row,
                             site_wait_sec=site_wait,
-                            ig_session=ig_session,
+                            ig_ctx=ig_ctx,
                         )
 
                         if _task_is_stuck_initial(pr_page):
@@ -1634,7 +1649,8 @@ def worker_loop():
 
         except PlaywrightTimeoutError as exc:
             log(f"⏳ مهلة: {exc}")
-            _close_temp_ig(ig_session[0], ig_session[1])
+            _close_temp_ig(ig_ctx, None)
+            ig_ctx = None
             try:
                 if browser:
                     browser.close()
@@ -1643,7 +1659,8 @@ def worker_loop():
             time.sleep(5)
         except Exception as exc:
             log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:200]}")
-            _close_temp_ig(ig_session[0], ig_session[1])
+            _close_temp_ig(ig_ctx, None)
+            ig_ctx = None
             try:
                 if browser:
                     browser.close()
