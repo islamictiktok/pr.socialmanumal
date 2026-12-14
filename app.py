@@ -33,10 +33,10 @@ RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
 MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "3")))
 
 VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "10")))
-FOLLOW_TIMEOUT = max(10, int(os.getenv("FOLLOW_TIMEOUT", "25")))
-LIKE_TIMEOUT = max(8, int(os.getenv("LIKE_TIMEOUT", "15")))
+FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "18")))
+LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "12")))
 VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
-MAX_SINGLE_TASK_SECONDS = max(30, int(os.getenv("MAX_SINGLE_TASK_SECONDS", "75")))
+MAX_SINGLE_TASK_SECONDS = max(20, int(os.getenv("MAX_SINGLE_TASK_SECONDS", "35")))
 
 # ============================================================
 # Runtime State
@@ -160,9 +160,9 @@ def dismiss_ig_popups(ig_page):
     ]:
         try:
             loc = ig_page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=400):
-                loc.click(timeout=1200)
-                ig_page.wait_for_timeout(150)
+            if loc.count() > 0 and loc.is_visible(timeout=250):
+                loc.click(timeout=900)
+                ig_page.wait_for_timeout(120)
         except Exception:
             pass
 
@@ -204,7 +204,7 @@ def _extract_target_from_panel(pr_page, fallback_target=""):
     if fallback_target:
         return fallback_target
     try:
-        panel_text = pr_page.locator("main, [role='dialog'], .content, .tasks, #cab").first.inner_text(timeout=1000) or ""
+        panel_text = pr_page.locator("main, [role='dialog'], .content, .tasks, #cab").first.inner_text(timeout=800) or ""
         m_url = re.search(r'(https?://(?:www\.)?instagram\.com/[^\s\'"<>]+)', panel_text)
         if m_url:
             return m_url.group(1).rstrip('.,;:!?')
@@ -231,8 +231,8 @@ def extract_ig_target_url(target):
 
 def verify_ig_session(ig_page):
     try:
-        ig_page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=25000)
-        ig_page.wait_for_timeout(1800)
+        ig_page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=18000)
+        ig_page.wait_for_timeout(1200)
         dismiss_ig_popups(ig_page)
         url = ig_page.url.lower()
         if "accounts/login" in url or "challenge" in url:
@@ -263,7 +263,7 @@ def _ig_page_health_check(ig_page, task_id):
             return "ig_challenge"
         if "/accounts/suspended" in cur_url:
             return "ig_suspended"
-        body = (ig_page.locator("body").inner_text(timeout=900) or "").lower()
+        body = (ig_page.locator("body").inner_text(timeout=600) or "").lower()
         if "sorry, this page isn" in body or "isn't available" in body:
             return "profile_not_available"
         if "try again later" in body or "suspicious" in body:
@@ -360,7 +360,7 @@ def _click_follow_header_js(ig_page):
 # ═══════════════════════════════════════════════════════════════
 # ✅ FOLLOW — إصلاح جراحي كامل
 # ═══════════════════════════════════════════════════════════════
-def perform_ig_follow(ig_page, target, task_id=""):
+def perform_ig_follow(ig_page, target, task_id="", hard_deadline=None):
     """
     ✅ target هنا **يجب أن يكون @username** (ليس URL).
     نُنشئ URL من username، ونتحقق من URL الصحيح.
@@ -370,16 +370,22 @@ def perform_ig_follow(ig_page, target, task_id=""):
         return False, "invalid_target"
 
     url = f"https://www.instagram.com/{username}/"
+    deadline_ts = hard_deadline or (time.time() + MAX_SINGLE_TASK_SECONDS)
 
     try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=22000)
+        if time.time() > deadline_ts:
+            return False, "follow_timeout_pre"
+
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=15000)
         try:
-            ig_page.wait_for_selector("main, header", timeout=7000)
+            ig_page.wait_for_selector("main, header", timeout=4500)
         except Exception:
             pass
-        ig_page.wait_for_timeout(1600)
+        ig_page.wait_for_timeout(1100)
         dismiss_ig_popups(ig_page)
-        ig_page.wait_for_timeout(300)
+
+        if time.time() > deadline_ts:
+            return False, "follow_timeout_after_load"
 
         # ✅ فحص URL دقيق
         actual_username = _extract_username_from_url(ig_page.url)
@@ -396,14 +402,16 @@ def perform_ig_follow(ig_page, target, task_id=""):
         # State check with retries
         initial = 'unknown'
         for attempt in range(2):
+            if time.time() > deadline_ts:
+                return False, "follow_timeout_state"
             initial = _check_follow_state_js(ig_page)
             if initial != 'unknown':
                 break
             if attempt < 1:
-                ig_page.wait_for_timeout(1100)
+                ig_page.wait_for_timeout(800)
                 try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=14000)
-                    ig_page.wait_for_timeout(1500)
+                    ig_page.reload(wait_until="domcontentloaded", timeout=10000)
+                    ig_page.wait_for_timeout(1000)
                     dismiss_ig_popups(ig_page)
                 except Exception:
                     pass
@@ -414,6 +422,9 @@ def perform_ig_follow(ig_page, target, task_id=""):
             return True, "already_following"
         if initial == 'unknown':
             return False, "follow_button_not_found"
+
+        if time.time() > deadline_ts:
+            return False, "follow_timeout_before_click"
 
         # ✅ PRIMARY: Playwright click (trusted events)
         log(f"👆 [#{task_id}] النقر على Follow")
@@ -427,9 +438,9 @@ def perform_ig_follow(ig_page, target, task_id=""):
             ).filter(
                 has_text=re.compile(r'^(Follow|Follow Back|متابعة|رد المتابعة)$', re.I)
             ).first
-            if btn.count() > 0 and btn.is_visible(timeout=800):
-                btn.scroll_into_view_if_needed(timeout=1500)
-                btn.click(timeout=3500)
+            if btn.count() > 0 and btn.is_visible(timeout=600):
+                btn.scroll_into_view_if_needed(timeout=1000)
+                btn.click(timeout=2500)
                 clicked = True
                 click_method = "playwright"
         except Exception:
@@ -447,17 +458,17 @@ def perform_ig_follow(ig_page, target, task_id=""):
 
         # Poll UI
         log(f"⏳ [#{task_id}] انتظار التأكيد UI (poll حتى {FOLLOW_TIMEOUT}s)")
-        deadline = time.time() + FOLLOW_TIMEOUT
+        deadline = min(time.time() + FOLLOW_TIMEOUT, deadline_ts)
         ui_confirmed = False
         while time.time() < deadline:
             if _check_follow_state_js(ig_page) == 'following':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(350)
 
-        if not ui_confirmed:
+        if not ui_confirmed and time.time() < deadline_ts:
             if _click_follow_header_js(ig_page):
-                ig_page.wait_for_timeout(1800)
+                ig_page.wait_for_timeout(1200)
                 if _check_follow_state_js(ig_page) == 'following':
                     ui_confirmed = True
 
@@ -465,19 +476,19 @@ def perform_ig_follow(ig_page, target, task_id=""):
             return False, "follow_not_confirmed_ui"
 
         # ✅ PERSISTENCE CHECK — يكشف optimistic UI
-        if not VERIFY_PERSISTENCE:
+        if not VERIFY_PERSISTENCE or time.time() > deadline_ts:
             return True, "followed_ui_only"
 
         log(f"🔍 [#{task_id}] التحقق من الاستمرارية (reload)...")
         ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
         reload_ok = True
         try:
-            ig_page.reload(wait_until="domcontentloaded", timeout=12000)
+            ig_page.reload(wait_until="domcontentloaded", timeout=9000)
             try:
-                ig_page.wait_for_selector("main, header", timeout=5000)
+                ig_page.wait_for_selector("main, header", timeout=3500)
             except Exception:
                 pass
-            ig_page.wait_for_timeout(600)
+            ig_page.wait_for_timeout(450)
             dismiss_ig_popups(ig_page)
         except Exception as exc:
             log(f"⚠️ [#{task_id}] reload فشل: {exc}")
@@ -494,6 +505,9 @@ def perform_ig_follow(ig_page, target, task_id=""):
         log(f"❌ [#{task_id}] لم يستمر ({final_state}) — server reject")
         inc_stat("tasks_reverted")
 
+        if time.time() > deadline_ts:
+            return False, f"follow_reverted_{final_state}"
+
         # Retry once
         log(f"🔄 [#{task_id}] محاولة ثانية بعد revert")
         try:
@@ -503,12 +517,12 @@ def perform_ig_follow(ig_page, target, task_id=""):
             ).filter(
                 has_text=re.compile(r'^(Follow|Follow Back|متابعة|رد المتابعة)$', re.I)
             ).first
-            if btn2.count() > 0 and btn2.is_visible(timeout=800):
-                btn2.click(timeout=3500)
-                ig_page.wait_for_timeout(1800)
+            if btn2.count() > 0 and btn2.is_visible(timeout=600):
+                btn2.click(timeout=2500)
+                ig_page.wait_for_timeout(1200)
                 try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=12000)
-                    ig_page.wait_for_timeout(1000)
+                    ig_page.reload(wait_until="domcontentloaded", timeout=9000)
+                    ig_page.wait_for_timeout(700)
                     dismiss_ig_popups(ig_page)
                     if _check_follow_state_js(ig_page) == 'following':
                         return True, "followed_after_reload_retry"
@@ -616,22 +630,29 @@ def _click_main_post_like(ig_page):
 # ═══════════════════════════════════════════════════════════════
 # ✅ LIKE — إصلاح مماثل
 # ═══════════════════════════════════════════════════════════════
-def perform_ig_like(ig_page, target, task_id=""):
+def perform_ig_like(ig_page, target, task_id="", hard_deadline=None):
     url = extract_ig_target_url(target)
     if not url:
         return False, "invalid_post_url"
     if not url.endswith("/"):
         url = url + "/"
 
+    deadline_ts = hard_deadline or (time.time() + MAX_SINGLE_TASK_SECONDS)
+
     try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=22000)
+        if time.time() > deadline_ts:
+            return False, "like_timeout_pre"
+
+        ig_page.goto(url, wait_until="domcontentloaded", timeout=15000)
         try:
-            ig_page.wait_for_selector("article, main section, [role='main']", timeout=8000)
+            ig_page.wait_for_selector("article, main section, [role='main']", timeout=5000)
         except Exception:
             pass
-        ig_page.wait_for_timeout(1600)
+        ig_page.wait_for_timeout(1100)
         dismiss_ig_popups(ig_page)
-        ig_page.wait_for_timeout(500)
+
+        if time.time() > deadline_ts:
+            return False, "like_timeout_after_load"
 
         health = _ig_page_health_check(ig_page, task_id)
         if health:
@@ -640,11 +661,13 @@ def perform_ig_like(ig_page, target, task_id=""):
 
         state = 'unknown'
         for attempt in range(2):
+            if time.time() > deadline_ts:
+                return False, "like_timeout_state"
             state = _get_main_post_like_state(ig_page)
             if state not in ('unknown', 'no_container'):
                 break
             if attempt < 1:
-                ig_page.wait_for_timeout(1200)
+                ig_page.wait_for_timeout(800)
 
         log(f"📊 [#{task_id}] حالة الإعجاب: {state}")
 
@@ -652,6 +675,9 @@ def perform_ig_like(ig_page, target, task_id=""):
             return True, "already_liked"
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
+
+        if time.time() > deadline_ts:
+            return False, "like_timeout_before_click"
 
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
@@ -662,14 +688,14 @@ def perform_ig_like(ig_page, target, task_id=""):
             loc = ig_page.locator(
                 "article svg[aria-label='Like'], main svg[aria-label='Like']"
             ).first
-            if loc.count() > 0 and loc.is_visible(timeout=800):
+            if loc.count() > 0 and loc.is_visible(timeout=600):
                 parent = loc.locator(
                     "xpath=ancestor::button[1] | ancestor::*[@role='button'][1]"
                 ).first
                 if parent.count() > 0:
-                    parent.click(timeout=3500)
+                    parent.click(timeout=2500)
                 else:
-                    loc.click(timeout=3500)
+                    loc.click(timeout=2500)
                 clicked = True
                 click_method = "playwright"
         except Exception:
@@ -687,17 +713,17 @@ def perform_ig_like(ig_page, target, task_id=""):
 
         # Poll UI
         log(f"⏳ [#{task_id}] انتظار التأكيد (poll حتى {LIKE_TIMEOUT}s)")
-        deadline = time.time() + LIKE_TIMEOUT
+        deadline = min(time.time() + LIKE_TIMEOUT, deadline_ts)
         ui_confirmed = False
         while time.time() < deadline:
             if _get_main_post_like_state(ig_page) == 'liked':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(350)
 
-        if not ui_confirmed:
+        if not ui_confirmed and time.time() < deadline_ts:
             if _click_main_post_like(ig_page):
-                ig_page.wait_for_timeout(1800)
+                ig_page.wait_for_timeout(1200)
                 if _get_main_post_like_state(ig_page) == 'liked':
                     ui_confirmed = True
 
@@ -705,19 +731,19 @@ def perform_ig_like(ig_page, target, task_id=""):
             return False, "like_not_confirmed"
 
         # PERSISTENCE CHECK
-        if not VERIFY_PERSISTENCE:
+        if not VERIFY_PERSISTENCE or time.time() > deadline_ts:
             return True, "liked_ui_only"
 
         log(f"🔍 [#{task_id}] التحقق من الاستمرارية (reload)...")
         ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
         reload_ok = True
         try:
-            ig_page.reload(wait_until="domcontentloaded", timeout=12000)
+            ig_page.reload(wait_until="domcontentloaded", timeout=9000)
             try:
-                ig_page.wait_for_selector("article, main section", timeout=5000)
+                ig_page.wait_for_selector("article, main section", timeout=3500)
             except Exception:
                 pass
-            ig_page.wait_for_timeout(600)
+            ig_page.wait_for_timeout(450)
             dismiss_ig_popups(ig_page)
         except Exception:
             reload_ok = False
@@ -732,6 +758,9 @@ def perform_ig_like(ig_page, target, task_id=""):
         log(f"❌ [#{task_id}] الإعجاب لم يستمر ({final})")
         inc_stat("tasks_reverted")
 
+        if time.time() > deadline_ts:
+            return False, f"like_reverted_{final}"
+
         # Retry
         log(f"🔄 [#{task_id}] محاولة ثانية")
         try:
@@ -743,13 +772,13 @@ def perform_ig_like(ig_page, target, task_id=""):
                     "xpath=ancestor::button[1] | ancestor::*[@role='button'][1]"
                 ).first
                 if parent.count() > 0:
-                    parent.click(timeout=3500)
+                    parent.click(timeout=2500)
                 else:
-                    loc2.click(timeout=3500)
-                ig_page.wait_for_timeout(1800)
+                    loc2.click(timeout=2500)
+                ig_page.wait_for_timeout(1200)
                 try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=12000)
-                    ig_page.wait_for_timeout(1000)
+                    ig_page.reload(wait_until="domcontentloaded", timeout=9000)
+                    ig_page.wait_for_timeout(700)
                     if _get_main_post_like_state(ig_page) == 'liked':
                         return True, "liked_after_reload_retry"
                 except Exception:
@@ -796,7 +825,7 @@ def extract_rows(cab):
 
 def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
     try:
-        pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=30000)
+        pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=22000)
         deadline = time.time() + max_seconds
         last = None
         while time.time() < deadline:
@@ -805,7 +834,7 @@ def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
                 last = cab
                 if not wait_for_rows or extract_rows(cab):
                     break
-            pr_page.wait_for_timeout(800)
+            pr_page.wait_for_timeout(600)
 
         if not last:
             log("⚠️ cab-data لم يظهر")
@@ -827,7 +856,7 @@ def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
 
 def page_has_break_message(pr_page):
     try:
-        body = (pr_page.locator("body").inner_text(timeout=900) or "").lower()
+        body = (pr_page.locator("body").inner_text(timeout=700) or "").lower()
         return any(p in body for p in (
             "استراحة", "خذ استراحة", "راحة", "انتظار",
             "لا توجد مهام", "no tasks", "take a break", "break",
@@ -849,7 +878,7 @@ def _has_open_stuck_button_visible(pr_page):
     for sel in selectors:
         try:
             loc = pr_page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=300):
+            if loc.count() > 0 and loc.is_visible(timeout=250):
                 return True
         except Exception:
             continue
@@ -861,7 +890,7 @@ def _open_stuck_task_button(pr_page):
         "button:has-text('فتح تلك المهمة')",
         "a:has-text('فتح تلك المهمة')",
         "[role='button']:has-text('فتح تلك المهمة')",
-    ], timeout_ms=3000)
+    ], timeout_ms=2500)
 
 
 def _has_verify_button_js(pr_page):
@@ -927,7 +956,7 @@ def _task_is_stuck_initial(pr_page):
                 return False
         except Exception:
             pass
-        body = pr_page.locator("body").inner_text(timeout=900) or ""
+        body = pr_page.locator("body").inner_text(timeout=700) or ""
         return ("لديك مهمة أخرى قيد التنفيذ" in body
                 or "مهمة أخرى قيد التنفيذ" in body)
     except Exception:
@@ -939,7 +968,7 @@ def _execute_stuck_task_now(pr_page, browser, ig_cookies):
     if not _has_open_stuck_button_visible(pr_page):
         body = ""
         try:
-            body = pr_page.locator("body").inner_text(timeout=800) or ""
+            body = pr_page.locator("body").inner_text(timeout=600) or ""
         except Exception:
             pass
         if "لديك مهمة أخرى قيد التنفيذ" not in body and "مهمة أخرى قيد التنفيذ" not in body:
@@ -949,9 +978,10 @@ def _execute_stuck_task_now(pr_page, browser, ig_cookies):
     if not _open_stuck_task_button(pr_page):
         return False
 
-    pr_page.wait_for_timeout(1200)
+    pr_page.wait_for_timeout(900)
     raw_target = _extract_target_from_panel(pr_page, "")
     like_url = _extract_like_url(pr_page)
+    stuck_deadline = time.time() + MAX_SINGLE_TASK_SECONDS
 
     ig_ctx = None
     ig_page = None
@@ -974,12 +1004,12 @@ def _execute_stuck_task_now(pr_page, browser, ig_cookies):
 
         if like_url:
             log(f"🔗 تنفيذ مهمة معلقة (like): {like_url[:80]}")
-            ok, reason = perform_ig_like(ig_page, like_url, task_id="stuck")
+            ok, reason = perform_ig_like(ig_page, like_url, task_id="stuck", hard_deadline=stuck_deadline)
         else:
             username = _extract_username_from_target(raw_target)
             if username:
                 log(f"🎯 تنفيذ مهمة معلقة (follow): @{username}")
-                ok, reason = perform_ig_follow(ig_page, f"@{username}", task_id="stuck")
+                ok, reason = perform_ig_follow(ig_page, f"@{username}", task_id="stuck", hard_deadline=stuck_deadline)
             else:
                 reason = "missing_stuck_target"
     finally:
@@ -987,12 +1017,12 @@ def _execute_stuck_task_now(pr_page, browser, ig_cookies):
 
     if ok:
         checked = False
-        deadline = time.time() + 5
+        deadline = min(time.time() + 4, stuck_deadline)
         while time.time() < deadline:
             if _click_verify_button(pr_page):
                 checked = True
                 break
-            pr_page.wait_for_timeout(400)
+            pr_page.wait_for_timeout(350)
         if checked:
             log("🔘 تحقق من المهمة المعلقة")
             pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
@@ -1025,15 +1055,15 @@ def _resolve_stuck_task(pr_page, browser=None, ig_cookies=None):
         "button:has-text('فتح تلك المهمة')",
         "button:has-text('مواصلة')",
         "a:has-text('فتح تلك المهمة')",
-    ], timeout_ms=3000)
+    ], timeout_ms=2500)
 
     if opened:
         log("📂 فُتحت")
-        deadline = time.time() + 6
+        deadline = time.time() + 5
         while time.time() < deadline:
             if _has_verify_button_js(pr_page) or _has_start_button_js(pr_page):
                 break
-            pr_page.wait_for_timeout(400)
+            pr_page.wait_for_timeout(350)
         if _has_verify_button_js(pr_page):
             log("🔘 تحقق")
             _click_verify_button(pr_page)
@@ -1050,12 +1080,12 @@ def _resolve_stuck_task(pr_page, browser=None, ig_cookies=None):
         if not _task_is_stuck_initial(pr_page):
             inc_stat("tasks_stuck_resolved")
             return True
-        pr_page.wait_for_timeout(400)
+        pr_page.wait_for_timeout(350)
 
     log("🔄 reload")
     try:
-        pr_page.reload(wait_until="domcontentloaded", timeout=18000)
-        pr_page.wait_for_timeout(1800)
+        pr_page.reload(wait_until="domcontentloaded", timeout=14000)
+        pr_page.wait_for_timeout(1200)
     except Exception:
         pass
     return True
@@ -1070,16 +1100,16 @@ def _cancel_task(pr_page, task_id=""):
         "button:has-text('الرابط لا يعمل')",
         "a:has-text('الرابط لا يعمل')",
         "button:has-text('Cancel task')",
-    ], timeout_ms=2500)
+    ], timeout_ms=2000)
     if cancelled:
-        pr_page.wait_for_timeout(800)
+        pr_page.wait_for_timeout(600)
         _click_if_visible(pr_page, [
             "button:has-text('تأكيد')",
             "button:has-text('نعم')",
             "button:has-text('حسناً')",
             "button:has-text('Confirm')",
-        ], timeout_ms=1800)
-        pr_page.wait_for_timeout(900)
+        ], timeout_ms=1500)
+        pr_page.wait_for_timeout(700)
 
 
 def _click_verify_button(pr_page):
@@ -1158,7 +1188,7 @@ def _extract_like_url(pr_page):
 
     # 4. Text regex
     try:
-        body = pr_page.locator("main, [role='dialog']").first.inner_text(timeout=900) or ""
+        body = pr_page.locator("main, [role='dialog']").first.inner_text(timeout=700) or ""
         m = re.search(r'(https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/[^\s\'"<>]+)', body)
         if m:
             return m.group(1).rstrip('.,;:!?')
@@ -1184,11 +1214,11 @@ def _close_temp_ig(ig_ctx, ig_page):
         pass
 
 
-def _click_if_visible(page, selectors, timeout_ms=3500):
+def _click_if_visible(page, selectors, timeout_ms=2500):
     for sel in selectors:
         try:
             loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=400):
+            if loc.count() > 0 and loc.is_visible(timeout=300):
                 loc.click(timeout=timeout_ms)
                 return True
         except Exception:
@@ -1231,7 +1261,7 @@ def _row_exists(pr_page, task_id, target):
 def _is_task_in_panel(pr_page, target):
     try:
         if target:
-            body = pr_page.locator("main, .content, .tasks, #cab").first.inner_text(timeout=700) or ""
+            body = pr_page.locator("main, .content, .tasks, #cab").first.inner_text(timeout=600) or ""
             if target in body:
                 return True
         for sel in ["[data-go='start']", "[data-go='next']", "[data-go='verify']", "[data-go='check']"]:
@@ -1290,7 +1320,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     log(f"▶️ بدء #{task_id} | {action} | {target or '(بدون)'} (محاولة {attempts+1}/{MAX_ATTEMPTS_PER_TASK})")
 
     if site_wait_sec > 0:
-        pr_page.wait_for_timeout(int(min(site_wait_sec, 10.0) * 1000))
+        pr_page.wait_for_timeout(int(min(site_wait_sec, 6.0) * 1000))
 
     # STEP 1: stuck check before opening
     if _task_is_stuck_initial(pr_page):
@@ -1308,9 +1338,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             row_btn = pr_page.locator("button.trow").filter(has_text=target).first
         if row_btn.count() > 0:
             try:
-                if row_btn.is_visible(timeout=700):
-                    row_btn.click(timeout=3500)
-                    pr_page.wait_for_timeout(350)
+                if row_btn.is_visible(timeout=500):
+                    row_btn.click(timeout=2500)
+                    pr_page.wait_for_timeout(250)
             except Exception:
                 pass
 
@@ -1341,7 +1371,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         if not started and _has_start_button_js(pr_page):
             _click_if_visible(pr_page, ["[data-go='start']", "button:has-text('بدء')"])
             started = True
-        pr_page.wait_for_timeout(450)
+        pr_page.wait_for_timeout(350)
 
     if not verify_found:
         if _task_is_stuck_initial(pr_page):
@@ -1393,13 +1423,14 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⏭️ action غير مدعوم: {action}")
         return None
 
-    # STEP 5: execute
+    # STEP 5: execute with thread timeout guard so a hung Playwright call never freezes the worker
     ig_ctx = None
     ig_page = None
     ok = False
     reason = "unknown"
 
-    try:
+    def _run_ig_action():
+        nonlocal ig_ctx, ig_page, ok, reason
         ig_ctx = browser.new_context(
             viewport={"width": 1280, "height": 800},
             locale="en-US",
@@ -1414,11 +1445,20 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         ig_page = ig_ctx.new_page()
 
         if action == "follow":
-            ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
+            ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id, hard_deadline=task_deadline)
         elif action == "like":
-            ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
-    finally:
-        _close_temp_ig(ig_ctx, ig_page)
+            ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id, hard_deadline=task_deadline)
+
+    ig_thread = threading.Thread(target=_run_ig_action, daemon=True)
+    ig_thread.start()
+    remaining_wait = max(3.0, task_deadline - time.time())
+    ig_thread.join(timeout=remaining_wait)
+    if ig_thread.is_alive():
+        log(f"⏱️ قطع مهمة #{task_id} لتجاوز الحد الزمني ({MAX_SINGLE_TASK_SECONDS}s)")
+        ok = False
+        reason = "ig_hard_timeout"
+
+    _close_temp_ig(ig_ctx, ig_page)
 
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
@@ -1433,12 +1473,12 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         # Try verify anyway
         log(f"🔄 تحقق رغم فشل IG")
         verified = False
-        deadline = time.time() + 3
+        deadline = time.time() + 2.5
         while time.time() < deadline:
             if _click_verify_button(pr_page):
                 verified = True
                 break
-            pr_page.wait_for_timeout(350)
+            pr_page.wait_for_timeout(300)
 
         if verified:
             log(f"🔘 تحقق بعد الفشل")
@@ -1460,12 +1500,12 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     log(f"✅ IG أكد ({reason}) - تحقق...")
 
     checked = False
-    deadline = time.time() + 5
+    deadline = time.time() + 4
     while time.time() < deadline:
         if _click_verify_button(pr_page):
             checked = True
             break
-        pr_page.wait_for_timeout(350)
+        pr_page.wait_for_timeout(300)
 
     if checked:
         log(f"🔘 تحقق #{task_id}")
@@ -1566,7 +1606,7 @@ def worker_loop():
                 finally:
                     _close_temp_ig(ig_ctx_check, ig_page_check)
 
-                cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=22)
+                cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=18)
                 if not cab:
                     set_stat("status", "pr_session_invalid")
                     browser.close()
@@ -1601,7 +1641,7 @@ def worker_loop():
                     )
 
                     if need_reload:
-                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=18)
+                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=16)
                         if fresh:
                             cab = fresh
                             last_reload_time = time.time()
@@ -1655,8 +1695,8 @@ def worker_loop():
                         consecutive_empty += 1
                         log(f"☕ لا مهام IG ({consecutive_empty})")
                         try:
-                            pr_page.reload(wait_until="domcontentloaded", timeout=18000)
-                            pr_page.wait_for_timeout(1800)
+                            pr_page.reload(wait_until="domcontentloaded", timeout=14000)
+                            pr_page.wait_for_timeout(1200)
                             last_reload_time = time.time()
                         except Exception:
                             pass
