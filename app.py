@@ -87,7 +87,10 @@ def inc_stat(key, amount=1):
 
 def get_stats():
     with stats_lock:
-        return dict(STATS)
+        d = dict(STATS)
+        if isinstance(d.get("completed_task_ids_count"), int):
+            pass
+        return d
 
 
 # ============================================================
@@ -263,6 +266,13 @@ def _extract_username_from_url(url):
             return ""
         return u
     return ""
+
+
+def _extract_post_shortcode(url):
+    if not url:
+        return ""
+    m = re.search(r'instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url)
+    return m.group(1) if m else ""
 
 
 def extract_ig_target_url(target):
@@ -1016,7 +1026,7 @@ def _extract_stuck_info(pr_page):
     return action, target
 
 
-def _resolve_stuck_task(pr_page, ig_page):
+def _resolve_stuck_task(pr_page, ig_page, ig_cookies):
     if not _task_is_stuck_initial(pr_page):
         return False
 
@@ -1261,7 +1271,7 @@ def _is_task_in_panel(pr_page, target):
 # ============================================================
 # CORE Task Execution (Reuses ig_page cleanly)
 # ============================================================
-def click_task_action_and_verify(pr_page, ig_page, row, site_wait_sec=0.0):
+def click_task_action_and_verify(pr_page, ig_page, ig_cookies, row, site_wait_sec=0.0):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -1305,7 +1315,7 @@ def click_task_action_and_verify(pr_page, ig_page, row, site_wait_sec=0.0):
 
     if _task_is_stuck_initial(pr_page):
         log(f"⚠️ stuck قبل #{task_id}")
-        _resolve_stuck_task(pr_page, ig_page)
+        _resolve_stuck_task(pr_page, ig_page, ig_cookies)
         attempted_reasons[task_id] = "skip"
         return None
 
@@ -1346,7 +1356,7 @@ def click_task_action_and_verify(pr_page, ig_page, row, site_wait_sec=0.0):
     if not verify_found:
         if _task_is_stuck_initial(pr_page):
             log(f"⚠️ stuck حقيقي بعد timeout #{task_id}")
-            _resolve_stuck_task(pr_page, ig_page)
+            _resolve_stuck_task(pr_page, ig_page, ig_cookies)
             attempted_reasons[task_id] = "skip"
             return None
 
@@ -1457,6 +1467,13 @@ def launch_browser(playwright_obj):
     )
 
 
+def _create_ig_page(ctx, ig_cookies):
+    ctx.add_cookies(ig_cookies)
+    page = ctx.new_page()
+    apply_optional_routing(ctx)
+    return page
+
+
 # ============================================================
 # Worker Loop with Smart Memory Management
 # ============================================================
@@ -1548,7 +1565,7 @@ def worker_loop():
 
                     if _task_is_stuck_initial(pr_page):
                         log("🔍 stuck at cycle start")
-                        _resolve_stuck_task(pr_page, ig_page)
+                        _resolve_stuck_task(pr_page, ig_page, ig_cookies)
                         force_reload = True
                         continue
 
@@ -1704,7 +1721,7 @@ def worker_loop():
                         site_wait = get_site_wait_seconds(fresh, default_sec=0.0)
 
                         result = click_task_action_and_verify(
-                            pr_page, ig_page, next_row,
+                            pr_page, ig_page, ig_cookies, next_row,
                             site_wait_sec=site_wait,
                         )
                         ig_tasks_since_recycle += 1
@@ -1729,3 +1746,89 @@ def worker_loop():
                             consecutive_skips = 0
                         else:
                             inc_stat("tasks_failed")
+                            log(f"⚠️ فشلت #{next_row.get('id')}")
+                            consecutive_skips = 0
+
+                        processed += 1
+
+                    s = get_stats()
+                    log(f"📊 الدورة: {processed} | RAM={s['memory_mb']}MB | مكتمل={s['tasks_completed']} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
+
+                    if not force_reload and not page_has_break_message(pr_page):
+                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
+                        if fresh:
+                            cab = fresh
+                            last_reload_time = time.time()
+
+        except PlaywrightTimeoutError as exc:
+            log(f"⏳ مهلة: {exc}")
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            time.sleep(5)
+        except Exception as exc:
+            log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:200]}")
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            time.sleep(5)
+
+
+# ============================================================
+# Flask
+# ============================================================
+app = Flask(__name__)
+
+
+def start_worker_once():
+    global worker_started
+    with worker_lock:
+        if worker_started:
+            return
+        worker_started = True
+        t = threading.Thread(target=worker_loop, name="prsocial-web-worker", daemon=True)
+        t.start()
+
+
+@app.before_request
+def ensure_started():
+    start_worker_once()
+
+
+@app.route("/")
+def index():
+    update_memory_stat()
+    return jsonify(get_stats())
+
+
+@app.route("/health")
+def health():
+    rss = update_memory_stat()
+    s = get_stats()
+    return jsonify({
+        "ok": True, "status": s.get("status"),
+        "pr_logged_in": s.get("pr_logged_in"),
+        "ig_logged_in": s.get("ig_logged_in"),
+        "memory_mb": rss,
+        "memory_recycles": s.get("memory_recycles"),
+        "tasks_completed": s.get("tasks_completed"),
+        "tasks_failed": s.get("tasks_failed"),
+        "tasks_skipped": s.get("tasks_skipped"),
+        "tasks_reverted": s.get("tasks_reverted"),
+        "tasks_url_mismatch": s.get("tasks_url_mismatch"),
+        "today_sum": s.get("today_sum"),
+        "today_tasks": s.get("today_tasks"),
+    })
+
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "10000")),
+        debug=False,
+        threaded=True,
+    )
