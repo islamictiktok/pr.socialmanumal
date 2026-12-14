@@ -3,6 +3,7 @@ import os
 import random
 import re
 import threading
+import gc
 import time
 
 from flask import Flask, jsonify
@@ -37,6 +38,11 @@ FOLLOW_TIMEOUT = max(10, int(os.getenv("FOLLOW_TIMEOUT", "25")))
 LIKE_TIMEOUT = max(8, int(os.getenv("LIKE_TIMEOUT", "15")))
 VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
 
+# ✅ Memory optimization settings for 512MB RAM free tier (preserves exact task logic)
+MAX_TRACKED_TASKS = max(200, int(os.getenv("MAX_TRACKED_TASKS", "1000")))
+BROWSER_RECYCLE_TASKS = max(10, int(os.getenv("BROWSER_RECYCLE_TASKS", "30")))
+BROWSER_RECYCLE_SECONDS = max(300, int(os.getenv("BROWSER_RECYCLE_SECONDS", "1500")))
+
 # ============================================================
 # Runtime State
 # ============================================================
@@ -60,6 +66,48 @@ attempted_reasons = {}
 missing_rows = {}
 task_attempts = {}
 completed_task_ids = set()
+
+
+def _trim_tracking_maps(now=None):
+    if now is None:
+        now = time.time()
+    stale_ttl = max(RETRY_COOLDOWN_SEC * 4, 1800)
+
+    for tid in [k for k, ts in recently_attempted.items() if (now - ts) > stale_ttl]:
+        recently_attempted.pop(tid, None)
+        attempted_reasons.pop(tid, None)
+
+    for tid in [k for k, ts in missing_rows.items() if (now - ts) > stale_ttl]:
+        missing_rows.pop(tid, None)
+
+    if len(recently_attempted) > MAX_TRACKED_TASKS:
+        oldest = sorted(recently_attempted.items(), key=lambda kv: kv[1])[: len(recently_attempted) - MAX_TRACKED_TASKS]
+        for tid, _ in oldest:
+            recently_attempted.pop(tid, None)
+            attempted_reasons.pop(tid, None)
+
+    if len(missing_rows) > MAX_TRACKED_TASKS:
+        oldest = sorted(missing_rows.items(), key=lambda kv: kv[1])[: len(missing_rows) - MAX_TRACKED_TASKS]
+        for tid, _ in oldest:
+            missing_rows.pop(tid, None)
+
+    if len(completed_task_ids) > MAX_TRACKED_TASKS * 2:
+        keep = list(completed_task_ids)[-MAX_TRACKED_TASKS:]
+        completed_task_ids.clear()
+        completed_task_ids.update(keep)
+
+    if len(task_attempts) > MAX_TRACKED_TASKS * 2:
+        keep_ids = set(recently_attempted.keys()) | set(completed_task_ids)
+        for tid in [k for k in task_attempts if k not in keep_ids][: len(task_attempts) - MAX_TRACKED_TASKS]:
+            task_attempts.pop(tid, None)
+
+
+def _release_memory():
+    _trim_tracking_maps()
+    try:
+        gc.collect()
+    except Exception:
+        pass
 
 
 def log(msg):
@@ -1078,6 +1126,10 @@ def _extract_like_url(pr_page):
 def _close_temp_ig(ig_ctx, ig_page):
     try:
         if ig_page and not ig_page.is_closed():
+            try:
+                ig_page.goto("about:blank", wait_until="commit", timeout=2000)
+            except Exception:
+                pass
             ig_page.close()
     except Exception:
         pass
@@ -1086,6 +1138,7 @@ def _close_temp_ig(ig_ctx, ig_page):
             ig_ctx.close()
     except Exception:
         pass
+    _release_memory()
 
 
 def _click_if_visible(page, selectors, timeout_ms=4000):
@@ -1384,13 +1437,19 @@ def launch_browser(playwright_obj):
         args=[
             "--no-sandbox", "--disable-setuid-sandbox",
             "--disable-dev-shm-usage", "--disable-gpu",
+            "--disable-software-rasterizer",
             "--disable-extensions", "--mute-audio", "--no-first-run",
+            "--disable-default-apps", "--disable-sync", "--disable-translate",
+            "--disable-background-networking", "--disable-component-update",
+            "--metrics-recording-only",
+            "--renderer-process-limit=2",
+            "--disk-cache-size=1", "--media-cache-size=1",
             "--disable-blink-features=AutomationControlled",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
             "--disable-ipc-flooding-protection",
-            "--js-flags=--max-old-space-size=384",
+            "--js-flags=--max-old-space-size=256",
         ],
     )
 
@@ -1467,8 +1526,32 @@ def worker_loop():
                 set_stat("status", "running")
                 log("🚀 بدء الحلقة")
                 last_reload_time = time.time()
+                browser_started_at = time.time()
+                browser_tasks_done = 0
 
                 while True:
+                    if (
+                        browser_tasks_done >= BROWSER_RECYCLE_TASKS
+                        or (time.time() - browser_started_at) >= BROWSER_RECYCLE_SECONDS
+                    ):
+                        log(f"♻️ تجديد المتصفح لتحرير الذاكرة (مهام={browser_tasks_done})")
+                        try:
+                            if pr_page and not pr_page.is_closed():
+                                pr_page.close()
+                        except Exception:
+                            pass
+                        try:
+                            if ctx:
+                                ctx.close()
+                        except Exception:
+                            pass
+                        try:
+                            if browser:
+                                browser.close()
+                        except Exception:
+                            pass
+                        _release_memory()
+                        break
                     if _task_is_stuck_initial(pr_page):
                         log("🔍 stuck at cycle start")
                         _resolve_stuck_task(pr_page)
@@ -1649,6 +1732,7 @@ def worker_loop():
                             consecutive_skips = 0
 
                         processed += 1
+                        browser_tasks_done += 1
 
                     s = get_stats()
                     log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} تحقق_بعد_فشل={s['tasks_verified_after_fail']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
