@@ -1,6 +1,5 @@
 import json
 import os
-import random
 import re
 import threading
 import time
@@ -20,7 +19,12 @@ IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
+
+# Fine-grained resource blocking: keep fonts & images enabled by default
+# so UI layout, cab-data, and verify buttons never break; block heavy media only.
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "true").strip().lower() in ("1", "true", "yes")
+BLOCK_IMAGES = os.getenv("BLOCK_IMAGES", "false").strip().lower() in ("1", "true", "yes")
+BLOCK_FONTS = os.getenv("BLOCK_FONTS", "false").strip().lower() in ("1", "true", "yes")
 
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
 PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
@@ -31,7 +35,7 @@ MISSING_ROW_COOLDOWN_SEC = max(30, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "60
 RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
 MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "3")))
 
-VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "10")))
+VERIFY_BUTTON_TIMEOUT = max(6, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "14")))
 FOLLOW_TIMEOUT = max(10, int(os.getenv("FOLLOW_TIMEOUT", "25")))
 LIKE_TIMEOUT = max(8, int(os.getenv("LIKE_TIMEOUT", "15")))
 VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
@@ -87,10 +91,7 @@ def inc_stat(key, amount=1):
 
 def get_stats():
     with stats_lock:
-        d = dict(STATS)
-        if isinstance(d.get("completed_task_ids_count"), int):
-            pass
-        return d
+        return dict(STATS)
 
 
 # ============================================================
@@ -198,11 +199,21 @@ def parse_cookies(raw_json, default_domain):
 # ============================================================
 # Routing & Lightweight Browser
 # ============================================================
-def apply_optional_routing(context):
-    if not BLOCK_HEAVY_MEDIA:
-        return
+def _build_blocked_types():
+    blocked = set()
+    if BLOCK_HEAVY_MEDIA:
+        blocked.add("media")
+    if BLOCK_IMAGES:
+        blocked.add("image")
+    if BLOCK_FONTS:
+        blocked.add("font")
+    return blocked
 
-    blocked_types = {"media", "image", "font"}
+
+def apply_optional_routing(context):
+    blocked_types = _build_blocked_types()
+    if not blocked_types:
+        return
 
     def _route_handler(route):
         try:
@@ -266,13 +277,6 @@ def _extract_username_from_url(url):
             return ""
         return u
     return ""
-
-
-def _extract_post_shortcode(url):
-    if not url:
-        return ""
-    m = re.search(r'instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)', url)
-    return m.group(1) if m else ""
 
 
 def extract_ig_target_url(target):
@@ -792,7 +796,7 @@ def extract_rows(cab):
     return []
 
 
-def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
+def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25):
     try:
         pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=45000)
         deadline = time.time() + max_seconds
@@ -1026,7 +1030,7 @@ def _extract_stuck_info(pr_page):
     return action, target
 
 
-def _resolve_stuck_task(pr_page, ig_page, ig_cookies):
+def _resolve_stuck_task(pr_page, ig_page):
     if not _task_is_stuck_initial(pr_page):
         return False
 
@@ -1271,7 +1275,7 @@ def _is_task_in_panel(pr_page, target):
 # ============================================================
 # CORE Task Execution (Reuses ig_page cleanly)
 # ============================================================
-def click_task_action_and_verify(pr_page, ig_page, ig_cookies, row, site_wait_sec=0.0):
+def click_task_action_and_verify(pr_page, ig_page, row, site_wait_sec=0.0):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -1315,7 +1319,7 @@ def click_task_action_and_verify(pr_page, ig_page, ig_cookies, row, site_wait_se
 
     if _task_is_stuck_initial(pr_page):
         log(f"⚠️ stuck قبل #{task_id}")
-        _resolve_stuck_task(pr_page, ig_page, ig_cookies)
+        _resolve_stuck_task(pr_page, ig_page)
         attempted_reasons[task_id] = "skip"
         return None
 
@@ -1356,7 +1360,7 @@ def click_task_action_and_verify(pr_page, ig_page, ig_cookies, row, site_wait_se
     if not verify_found:
         if _task_is_stuck_initial(pr_page):
             log(f"⚠️ stuck حقيقي بعد timeout #{task_id}")
-            _resolve_stuck_task(pr_page, ig_page, ig_cookies)
+            _resolve_stuck_task(pr_page, ig_page)
             attempted_reasons[task_id] = "skip"
             return None
 
@@ -1467,13 +1471,6 @@ def launch_browser(playwright_obj):
     )
 
 
-def _create_ig_page(ctx, ig_cookies):
-    ctx.add_cookies(ig_cookies)
-    page = ctx.new_page()
-    apply_optional_routing(ctx)
-    return page
-
-
 # ============================================================
 # Worker Loop with Smart Memory Management
 # ============================================================
@@ -1533,7 +1530,8 @@ def worker_loop():
 
                 set_stat("status", "running")
                 rss_now = update_memory_stat()
-                log(f"🚀 بدء الحلقة (RAM={rss_now}MB)")
+                blocked_desc = sorted(list(_build_blocked_types())) or ["none"]
+                log(f"🚀 بدء الحلقة (RAM={rss_now}MB | blocked={blocked_desc})")
                 last_reload_time = time.time()
 
                 while True:
@@ -1554,9 +1552,6 @@ def worker_loop():
                         except Exception:
                             pass
                         try:
-                            ctx.clear_cookies()
-                            ctx.add_cookies(pr_cookies)
-                            ctx.add_cookies(ig_cookies)
                             ig_page = ctx.new_page()
                         except Exception:
                             pass
@@ -1565,13 +1560,13 @@ def worker_loop():
 
                     if _task_is_stuck_initial(pr_page):
                         log("🔍 stuck at cycle start")
-                        _resolve_stuck_task(pr_page, ig_page, ig_cookies)
+                        _resolve_stuck_task(pr_page, ig_page)
                         force_reload = True
                         continue
 
                     if force_reload:
                         log("🔄 reload")
-                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
+                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
                         if fresh:
                             cab = fresh
                             last_reload_time = time.time()
@@ -1586,7 +1581,7 @@ def worker_loop():
                     )
 
                     if need_reload:
-                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
+                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
                         if fresh:
                             cab = fresh
                             last_reload_time = time.time()
@@ -1721,7 +1716,7 @@ def worker_loop():
                         site_wait = get_site_wait_seconds(fresh, default_sec=0.0)
 
                         result = click_task_action_and_verify(
-                            pr_page, ig_page, ig_cookies, next_row,
+                            pr_page, ig_page, next_row,
                             site_wait_sec=site_wait,
                         )
                         ig_tasks_since_recycle += 1
