@@ -4,9 +4,15 @@ import random
 import re
 import threading
 import time
+import urllib.request
 
 from flask import Flask, jsonify
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+try:
+    from curl_cffi import requests as curl_requests
+except Exception:
+    curl_requests = None
 
 # ============================================================
 # Configuration
@@ -18,12 +24,12 @@ PR_COOKIES_RAW = os.getenv("PR_COOKIES_JSON", "[]")
 IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "6")))
+MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "4")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
-# ✅ NEW: التحقق من الاستمرارية (يضيف ~2-3s لكل مهمة لكن يضمن 100% دقة)
-VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
+# ✅ التحقق من الاستمرارية (معطل افتراضياً لتخفيف الذاكرة وتجنب reload على إنستغرام)
+VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "false").strip().lower() in ("1", "true", "yes")
 PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
 
 RETRY_COOLDOWN_SEC = max(60, int(os.getenv("RETRY_COOLDOWN_SEC", "180")))
@@ -125,6 +131,16 @@ def parse_cookies(raw_json, default_domain):
             cookie["expires"] = int(exp)
         cookies.append(cookie)
     return cookies
+
+
+def cookies_to_header(cookies):
+    pairs = []
+    for c in cookies or []:
+        name = str(c.get("name") or "").strip()
+        value = str(c.get("value") or "").strip()
+        if name and value:
+            pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
 
 
 # ============================================================
@@ -752,6 +768,62 @@ def perform_ig_like(ig_page, target, task_id=""):
 # ============================================================
 # PR.SOCIAL
 # ============================================================
+def _parse_cab_from_html(html_text):
+    if not html_text:
+        return None
+    m = re.search(
+        r'<script[^>]*id=["\']cab-data["\'][^>]*>(.*?)</script>',
+        html_text,
+        re.S | re.I,
+    )
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    if not raw:
+        return None
+    return json.loads(raw)
+
+
+def fetch_pr_cab_http(pr_cookies):
+    cookie_hdr = cookies_to_header(pr_cookies)
+    if not cookie_hdr:
+        return None
+    headers = {
+        "Cookie": cookie_hdr,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    try:
+        if curl_requests is not None:
+            resp = curl_requests.get(
+                PR_TASKS_URL,
+                headers=headers,
+                impersonate="chrome131",
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                cab = _parse_cab_from_html(resp.text)
+                if isinstance(cab, dict):
+                    return cab
+    except Exception:
+        pass
+
+    try:
+        req = urllib.request.Request(PR_TASKS_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            html_text = resp.read().decode("utf-8", errors="ignore")
+            cab = _parse_cab_from_html(html_text)
+            if isinstance(cab, dict):
+                return cab
+    except Exception:
+        pass
+    return None
+
+
 def read_cab_data(pr_page):
     try:
         raw = pr_page.evaluate("""
@@ -808,6 +880,25 @@ def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
     except Exception as exc:
         log(f"⚠️ خطأ فتح المهام: {type(exc).__name__}")
         return None
+
+
+def ensure_pr_page_open(browser, pr_cookies, existing_ctx=None, existing_page=None):
+    if existing_page is not None and not existing_page.is_closed():
+        return existing_ctx, existing_page
+    if existing_ctx is None:
+        existing_ctx = browser.new_context(
+            viewport={"width": 800, "height": 600},
+            locale="ar",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(existing_ctx)
+        existing_ctx.add_cookies(pr_cookies)
+    page = existing_ctx.new_page()
+    return existing_ctx, page
 
 
 def page_has_break_message(pr_page):
@@ -1418,22 +1509,11 @@ def worker_loop():
     while True:
         browser = None
         ig_ctx = None
+        pr_ctx = None
+        pr_page = None
         try:
             with sync_playwright() as p:
                 browser = launch_browser(p)
-
-                ctx = browser.new_context(
-                    viewport={"width": 800, "height": 600},
-                    locale="ar",
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                )
-                apply_optional_routing(ctx)
-                ctx.add_cookies(pr_cookies)
-                pr_page = ctx.new_page()
 
                 set_stat("status", "verifying_sessions")
                 ig_ctx = _create_ig_context(browser, ig_cookies)
@@ -1453,21 +1533,36 @@ def worker_loop():
                     except Exception:
                         pass
 
-                cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
-                if not cab:
-                    set_stat("status", "pr_session_invalid")
-                    _close_temp_ig(ig_ctx, None)
-                    ig_ctx = None
-                    browser.close()
-                    time.sleep(LOOP_IDLE_SECONDS)
-                    continue
+                cab = fetch_pr_cab_http(pr_cookies)
+                if cab:
+                    frame = cab.get("frame") if isinstance(cab.get("frame"), dict) else {}
+                    if frame.get("ok") is False:
+                        set_stat("pr_logged_in", False)
+                        _close_temp_ig(ig_ctx, None)
+                        ig_ctx = None
+                        browser.close()
+                        time.sleep(LOOP_IDLE_SECONDS)
+                        continue
+                    user = (frame.get("user") or {}).get("username") or "unknown"
+                    log(f"✅ PR.SOCIAL (HTTP): {user}")
+                    set_stat("pr_logged_in", True)
+                else:
+                    pr_ctx, pr_page = ensure_pr_page_open(browser, pr_cookies)
+                    cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
+                    if not cab:
+                        set_stat("status", "pr_session_invalid")
+                        _close_temp_ig(ig_ctx, None)
+                        ig_ctx = None
+                        browser.close()
+                        time.sleep(LOOP_IDLE_SECONDS)
+                        continue
 
                 set_stat("status", "running")
                 log("🚀 بدء الحلقة")
                 last_reload_time = time.time()
 
                 while True:
-                    if _task_is_stuck_initial(pr_page):
+                    if pr_page is not None and not pr_page.is_closed() and _task_is_stuck_initial(pr_page):
                         log("🔍 stuck at cycle start")
                         _resolve_stuck_task(pr_page)
                         force_reload = True
@@ -1475,14 +1570,18 @@ def worker_loop():
 
                     if force_reload:
                         log("🔄 reload")
-                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
-                        if fresh:
-                            cab = fresh
+                        fresh_http = fetch_pr_cab_http(pr_cookies)
+                        if fresh_http:
+                            cab = fresh_http
                             last_reload_time = time.time()
+                        elif pr_page is not None and not pr_page.is_closed():
+                            fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
+                            if fresh:
+                                cab = fresh
+                                last_reload_time = time.time()
                         force_reload = False
                         continue
 
-                    cab = read_cab_data(pr_page)
                     need_reload = (
                         not cab
                         or not extract_rows(cab)
@@ -1490,10 +1589,15 @@ def worker_loop():
                     )
 
                     if need_reload:
-                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
-                        if fresh:
-                            cab = fresh
+                        fresh_http = fetch_pr_cab_http(pr_cookies)
+                        if fresh_http:
+                            cab = fresh_http
                             last_reload_time = time.time()
+                        elif pr_page is not None and not pr_page.is_closed():
+                            fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
+                            if fresh:
+                                cab = fresh
+                                last_reload_time = time.time()
 
                     if not cab:
                         time.sleep(10)
@@ -1528,7 +1632,7 @@ def worker_loop():
                         time.sleep(RATE_LIMIT_WAIT_SEC)
                         continue
 
-                    if page_has_break_message(pr_page):
+                    if pr_page is not None and not pr_page.is_closed() and page_has_break_message(pr_page):
                         log(f"☕ استراحة {LOOP_IDLE_SECONDS}s")
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
@@ -1543,12 +1647,17 @@ def worker_loop():
                     if not ig_rows:
                         consecutive_empty += 1
                         log(f"☕ لا مهام IG ({consecutive_empty})")
-                        try:
-                            pr_page.reload(wait_until="domcontentloaded", timeout=25000)
-                            pr_page.wait_for_timeout(2500)
+                        fresh_http = fetch_pr_cab_http(pr_cookies)
+                        if fresh_http:
+                            cab = fresh_http
                             last_reload_time = time.time()
-                        except Exception:
-                            pass
+                        elif pr_page is not None and not pr_page.is_closed():
+                            try:
+                                pr_page.reload(wait_until="domcontentloaded", timeout=25000)
+                                pr_page.wait_for_timeout(2500)
+                                last_reload_time = time.time()
+                            except Exception:
+                                pass
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
 
@@ -1572,10 +1681,12 @@ def worker_loop():
                     consecutive_skips = 0
 
                     while processed < MAX_TASKS_PER_CYCLE:
-                        if page_has_break_message(pr_page):
+                        if pr_page is not None and not pr_page.is_closed() and page_has_break_message(pr_page):
                             break
 
-                        fresh = read_cab_data(pr_page)
+                        fresh = fetch_pr_cab_http(pr_cookies)
+                        if not fresh and pr_page is not None and not pr_page.is_closed():
+                            fresh = read_cab_data(pr_page)
                         if not fresh:
                             break
 
@@ -1616,6 +1727,10 @@ def worker_loop():
                             log(f"⏸️ كل المهام ({len(fresh_ig)}) في cooldown")
                             break
 
+                        pr_ctx, pr_page = ensure_pr_page_open(browser, pr_cookies, pr_ctx, pr_page)
+                        if pr_page.url.rstrip("/") != PR_TASKS_URL.rstrip("/"):
+                            open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
+
                         site_wait = get_site_wait_seconds(fresh, default_sec=0.0)
 
                         result = click_task_action_and_verify(
@@ -1652,7 +1767,11 @@ def worker_loop():
                     s = get_stats()
                     log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} تحقق_بعد_فشل={s['tasks_verified_after_fail']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
 
-                    if not force_reload and not page_has_break_message(pr_page):
+                    fresh_after = fetch_pr_cab_http(pr_cookies)
+                    if fresh_after:
+                        cab = fresh_after
+                        last_reload_time = time.time()
+                    elif not force_reload and pr_page is not None and not pr_page.is_closed() and not page_has_break_message(pr_page):
                         fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
                         if fresh:
                             cab = fresh
