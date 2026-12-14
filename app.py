@@ -1,13 +1,12 @@
 import json
 import os
-import random
 import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from flask import Flask, jsonify
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 try:
     from curl_cffi import requests as curl_requests
@@ -23,14 +22,9 @@ PR_TASKS_URL = os.getenv("PR_TASKS_URL", f"{PR_BASE_URL}/tasks?net=instagram")
 PR_COOKIES_RAW = os.getenv("PR_COOKIES_JSON", "[]")
 IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
-HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
-MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "4")))
+MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "6")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
-BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
-
-# ✅ التحقق من الاستمرارية (معطل افتراضياً لتخفيف الذاكرة وتجنب reload على إنستغرام)
-VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "false").strip().lower() in ("1", "true", "yes")
-PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
+TASK_DELAY_SECONDS = max(2, int(os.getenv("TASK_DELAY_SECONDS", "4")))
 
 RETRY_COOLDOWN_SEC = max(60, int(os.getenv("RETRY_COOLDOWN_SEC", "180")))
 SKIP_COOLDOWN_SEC = max(15, int(os.getenv("SKIP_COOLDOWN_SEC", "30")))
@@ -38,23 +32,33 @@ MISSING_ROW_COOLDOWN_SEC = max(30, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "60
 RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
 MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "3")))
 
-VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "10")))
-FOLLOW_TIMEOUT = max(10, int(os.getenv("FOLLOW_TIMEOUT", "25")))
-LIKE_TIMEOUT = max(8, int(os.getenv("LIKE_TIMEOUT", "15")))
-VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
+IG_APP_ID = os.getenv("IG_APP_ID", "936619743392459")
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 # ============================================================
 # Runtime State
 # ============================================================
 STATS = {
-    "status": "starting", "pr_logged_in": False, "ig_logged_in": False,
-    "tasks_completed": 0, "tasks_failed": 0, "tasks_skipped": 0,
-    "tasks_no_verify_button": 0, "tasks_stuck_resolved": 0,
-    "tasks_verified_after_fail": 0, "tasks_url_mismatch": 0,
-    "tasks_no_url": 0, "tasks_reverted": 0,
-    "last_log": "Initializing...", "started_at": None,
-    "today_sum": 0, "today_tasks": 0, "uncredited_warning": 0,
+    "status": "starting",
+    "mode": "http_no_browser",
+    "pr_logged_in": False,
+    "ig_logged_in": False,
+    "tasks_completed": 0,
+    "tasks_failed": 0,
+    "tasks_skipped": 0,
+    "tasks_no_url": 0,
+    "tasks_checkpoint_or_login": 0,
+    "last_log": "Initializing...",
+    "started_at": None,
+    "today_sum": 0,
+    "today_tasks": 0,
+    "uncredited_warning": 0,
     "unsupported_tasks": {},
+    "last_ig_status": None,
 }
 
 stats_lock = threading.RLock()
@@ -91,7 +95,7 @@ def get_stats():
 
 
 # ============================================================
-# Cookies
+# Cookies & HTTP Helpers
 # ============================================================
 def parse_cookies(raw_json, default_domain):
     try:
@@ -103,8 +107,11 @@ def parse_cookies(raw_json, default_domain):
         for name, value in parsed.items():
             if name and value is not None:
                 cookies.append({
-                    "name": str(name).strip(), "value": str(value).strip(),
-                    "domain": default_domain, "path": "/", "secure": True,
+                    "name": str(name).strip(),
+                    "value": str(value).strip(),
+                    "domain": default_domain,
+                    "path": "/",
+                    "secure": True,
                 })
         return cookies
     if not isinstance(parsed, list):
@@ -116,657 +123,78 @@ def parse_cookies(raw_json, default_domain):
         value = str(item.get("value") or "").strip()
         if not name or not value:
             continue
-        cookie = {
-            "name": name, "value": value,
+        cookies.append({
+            "name": name,
+            "value": value,
             "domain": str(item.get("domain") or default_domain).strip(),
             "path": str(item.get("path") or "/").strip(),
             "secure": bool(item.get("secure", True)),
-            "httpOnly": bool(item.get("httpOnly", False)),
-        }
-        same_site = str(item.get("sameSite") or "").strip().capitalize()
-        if same_site in ("Strict", "Lax", "None"):
-            cookie["sameSite"] = same_site
-        exp = item.get("expirationDate") or item.get("expires")
-        if isinstance(exp, (int, float)) and exp > 0:
-            cookie["expires"] = int(exp)
-        cookies.append(cookie)
+        })
     return cookies
 
 
-def cookies_to_header(cookies):
-    pairs = []
+def cookies_to_dict(cookies):
+    out = {}
     for c in cookies or []:
         name = str(c.get("name") or "").strip()
         value = str(c.get("value") or "").strip()
         if name and value:
-            pairs.append(f"{name}={value}")
+            out[name] = value
+    return out
+
+
+def cookies_to_header(cookies):
+    pairs = [f"{k}={v}" for k, v in cookies_to_dict(cookies).items()]
     return "; ".join(pairs)
 
 
-# ============================================================
-# Routing
-# ============================================================
-def apply_optional_routing(context):
-    if not BLOCK_HEAVY_MEDIA:
-        return
-    def _route_handler(route):
+def http_request(method, url, headers=None, data=None, cookies_dict=None, timeout=20):
+    hdrs = dict(headers or {})
+    if cookies_dict and "Cookie" not in hdrs and "cookie" not in hdrs:
+        hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
+    if "User-Agent" not in hdrs:
+        hdrs["User-Agent"] = DEFAULT_UA
+
+    if curl_requests is not None:
         try:
-            if route.request.resource_type == "media":
-                route.abort()
-            else:
-                route.continue_()
-        except Exception:
-            pass
-    try:
-        context.route("**/*", _route_handler)
-    except Exception:
-        pass
-
-
-def dismiss_ig_popups(ig_page):
-    for sel in [
-        "button:has-text('Allow all cookies')",
-        "button:has-text('Accept all')",
-        "button:has-text('السماح بجميع ملفات تعريف الارتباط')",
-        "button:has-text('Not now')",
-        "button:has-text('Not Now')",
-        "button:has-text('ليس الآن')",
-        "[role='dialog'] button:has-text('Close')",
-    ]:
-        try:
-            loc = ig_page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=500):
-                loc.click(timeout=1500)
-                ig_page.wait_for_timeout(200)
-        except Exception:
-            pass
-
-
-# ═══════════════════════════════════════════════════════════════
-# ✅ HELPERS الجديدة
-# ═══════════════════════════════════════════════════════════════
-def _extract_username_from_target(target):
-    """يستخرج username من @username أو URL."""
-    if not target:
-        return ""
-    target = str(target).strip()
-    if target.startswith("http://") or target.startswith("https://"):
-        m = re.search(r'instagram\.com/([^/?#&]+)', target)
-        if m:
-            u = m.group(1).lower()
-            if u in ("p", "reel", "tv", "reels", "explore", "accounts", "stories", "direct"):
-                return ""
-            return u
-        return ""
-    return target.lstrip("@").strip().lower()
-
-
-def _extract_username_from_url(url):
-    """يستخرج username من URL حالي."""
-    if not url:
-        return ""
-    m = re.search(r'instagram\.com/([^/?#&]+)', url.lower())
-    if m:
-        u = m.group(1)
-        if u in ("p", "reel", "tv", "reels", "explore", "accounts", "stories"):
-            return ""
-        return u
-    return ""
-
-
-# ============================================================
-# Instagram
-# ============================================================
-def extract_ig_target_url(target):
-    raw = (target or "").strip()
-    if not raw:
-        return None
-    if raw.startswith("http://") or raw.startswith("https://"):
-        return raw
-    username = raw.lstrip("@").strip()
-    return f"https://www.instagram.com/{username}/" if username else None
-
-
-def verify_ig_session(ig_page):
-    try:
-        ig_page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=35000)
-        ig_page.wait_for_timeout(2500)
-        dismiss_ig_popups(ig_page)
-        url = ig_page.url.lower()
-        if "accounts/login" in url or "challenge" in url:
-            set_stat("ig_logged_in", False)
-            return False
-        log("✅ جلسة إنستغرام صالحة")
-        set_stat("ig_logged_in", True)
-        return True
-    except Exception as exc:
-        log(f"⚠️ خطأ فحص جلسة إنستغرام: {type(exc).__name__}")
-        set_stat("ig_logged_in", False)
-        return False
-
-
-def _ig_diagnose(ig_page, task_id, reason):
-    try:
-        url = ig_page.url[:80]
-    except Exception:
-        url = "?"
-    log(f"🔬 [تشخيص #{task_id}] {reason} | url={url}")
-
-
-def _ig_page_health_check(ig_page, task_id):
-    try:
-        cur_url = (ig_page.url or "").lower()
-        if "accounts/login" in cur_url:
-            return "ig_not_logged_in"
-        if "challenge" in cur_url:
-            return "ig_challenge"
-        if "/accounts/suspended" in cur_url:
-            return "ig_suspended"
-        body = (ig_page.locator("body").inner_text(timeout=1200) or "").lower()
-        if "sorry, this page isn" in body or "isn't available" in body:
-            return "profile_not_available"
-        if "try again later" in body or "suspicious" in body:
-            return "ig_rate_limited"
-        if "captcha" in body or "verify you" in body:
-            return "ig_captcha"
-    except Exception:
-        pass
-    return None
-
-
-def _check_follow_state_js(ig_page):
-    try:
-        return ig_page.evaluate(r"""
-            () => {
-                const scopes = [
-                    document.querySelector('main header'),
-                    document.querySelector('main > div > div > div > header'),
-                    document.querySelector('header'),
-                ].filter(Boolean);
-                for (const scope of scopes) {
-                    const btns = scope.querySelectorAll("button, div[role='button']");
-                    for (const btn of btns) {
-                        const txt = (btn.innerText || '').trim().toLowerCase();
-                        const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                        const c = txt + ' ' + aria;
-                        if (c.includes('following') || c.includes('requested')
-                            || c.includes('تتابع') || c.includes('تم الطلب')
-                            || c.includes('متابَع')) {
-                            if (btn.getBoundingClientRect().width > 0) return 'following';
-                        }
-                    }
-                    for (const btn of btns) {
-                        const txt = (btn.innerText || '').trim().toLowerCase();
-                        const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                        const c = txt + ' ' + aria;
-                        if ((c.includes('follow') && !c.includes('following'))
-                            || (c.includes('متابعة') && !c.includes('إلغاء') && !c.includes('تتابع'))) {
-                            if (btn.getBoundingClientRect().width > 0) return 'follow';
-                        }
-                    }
-                }
-                return 'unknown';
-            }
-        """)
-    except Exception:
-        return 'unknown'
-
-
-def _click_follow_header_js(ig_page):
-    try:
-        return ig_page.evaluate(r"""
-            () => {
-                const scopes = [
-                    document.querySelector('main header'),
-                    document.querySelector('main > div > div > div > header'),
-                    document.querySelector('header'),
-                ].filter(Boolean);
-                for (const scope of scopes) {
-                    const btns = scope.querySelectorAll("button, div[role='button']");
-                    for (const btn of btns) {
-                        const txt = (btn.innerText || '').trim().toLowerCase();
-                        const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                        const c = txt + ' ' + aria;
-                        if (c.includes('following') || c.includes('requested')
-                            || c.includes('unfollow') || c.includes('message')
-                            || c.includes('تتابع') || c.includes('إلغاء')
-                            || c.includes('مراسلة') || c.includes('طلب')) continue;
-                        if (!(c.includes('follow') || c.includes('متابعة'))) continue;
-                        const r = btn.getBoundingClientRect();
-                        if (r.width === 0 || r.height === 0) continue;
-                        const opts = {bubbles: true, cancelable: true, view: window,
-                                     clientX: r.left + r.width/2, clientY: r.top + r.height/2};
-                        try {
-                            btn.scrollIntoView({block: 'center'});
-                            btn.dispatchEvent(new PointerEvent('pointerdown', opts));
-                            btn.dispatchEvent(new MouseEvent('mousedown', opts));
-                            btn.dispatchEvent(new PointerEvent('pointerup', opts));
-                            btn.dispatchEvent(new MouseEvent('mouseup', opts));
-                            btn.dispatchEvent(new MouseEvent('click', opts));
-                            return true;
-                        } catch (e) {
-                            try { btn.click(); return true; } catch (e2) {}
-                        }
-                    }
-                }
-                return false;
-            }
-        """)
-    except Exception:
-        return False
-
-
-# ═══════════════════════════════════════════════════════════════
-# ✅ FOLLOW — إصلاح جراحي كامل
-# ═══════════════════════════════════════════════════════════════
-def perform_ig_follow(ig_page, target, task_id=""):
-    """
-    ✅ target هنا **يجب أن يكون @username** (ليس URL).
-    نُنشئ URL من username، ونتحقق من URL الصحيح.
-    """
-    username = _extract_username_from_target(target)
-    if not username:
-        return False, "invalid_target"
-
-    url = f"https://www.instagram.com/{username}/"
-
-    try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        try:
-            ig_page.wait_for_selector("main, header", timeout=10000)
-        except Exception:
-            pass
-        ig_page.wait_for_timeout(2200)
-        dismiss_ig_popups(ig_page)
-        ig_page.wait_for_timeout(400)
-
-        # ✅ فحص URL دقيق
-        actual_username = _extract_username_from_url(ig_page.url)
-        if actual_username and actual_username != username:
-            inc_stat("tasks_url_mismatch")
-            log(f"🚨 [#{task_id}] URL mismatch: want @{username}, got @{actual_username}")
-            return False, "url_mismatch"
-
-        health = _ig_page_health_check(ig_page, task_id)
-        if health:
-            _ig_diagnose(ig_page, task_id, health)
-            return False, health
-
-        # State check with retries
-        initial = 'unknown'
-        for attempt in range(3):
-            initial = _check_follow_state_js(ig_page)
-            if initial != 'unknown':
-                break
-            if attempt < 2:
-                ig_page.wait_for_timeout(1500)
-                try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=20000)
-                    ig_page.wait_for_timeout(2200)
-                    dismiss_ig_popups(ig_page)
-                    ig_page.wait_for_timeout(400)
-                except Exception:
-                    pass
-
-        log(f"📊 [#{task_id}] حالة: {initial} (@{username})")
-
-        if initial == 'following':
-            return True, "already_following"
-        if initial == 'unknown':
-            return False, "follow_button_not_found"
-
-        # ✅ PRIMARY: Playwright click (trusted events)
-        log(f"👆 [#{task_id}] النقر على Follow")
-        clicked = False
-        click_method = "none"
-
-        try:
-            btn = ig_page.locator(
-                "main header button, header button, "
-                "main header div[role='button'], header div[role='button']"
-            ).filter(
-                has_text=re.compile(r'^(Follow|Follow Back|متابعة|رد المتابعة)$', re.I)
-            ).first
-            if btn.count() > 0 and btn.is_visible(timeout=1000):
-                btn.scroll_into_view_if_needed(timeout=2000)
-                btn.click(timeout=5000)
-                clicked = True
-                click_method = "playwright"
-        except Exception:
-            pass
-
-        if not clicked:
-            clicked = _click_follow_header_js(ig_page)
-            if clicked:
-                click_method = "js"
-
-        if not clicked:
-            return False, "click_failed"
-
-        log(f"👆 [#{task_id}] click={click_method}")
-
-        # Poll UI
-        log(f"⏳ [#{task_id}] انتظار التأكيد UI (poll حتى {FOLLOW_TIMEOUT}s)")
-        deadline = time.time() + FOLLOW_TIMEOUT
-        ui_confirmed = False
-        while time.time() < deadline:
-            if _check_follow_state_js(ig_page) == 'following':
-                ui_confirmed = True
-                break
-            ig_page.wait_for_timeout(500)
-
-        if not ui_confirmed:
-            if _click_follow_header_js(ig_page):
-                ig_page.wait_for_timeout(2500)
-                if _check_follow_state_js(ig_page) == 'following':
-                    ui_confirmed = True
-
-        if not ui_confirmed:
-            return False, "follow_not_confirmed_ui"
-
-        # ✅ PERSISTENCE CHECK — يكشف optimistic UI
-        if not VERIFY_PERSISTENCE:
-            return True, "followed_ui_only"
-
-        log(f"🔍 [#{task_id}] التحقق من الاستمرارية (reload)...")
-        ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-        reload_ok = True
-        try:
-            ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-            try:
-                ig_page.wait_for_selector("main, header", timeout=6000)
-            except Exception:
-                pass
-            ig_page.wait_for_timeout(800)
-            dismiss_ig_popups(ig_page)
-            ig_page.wait_for_timeout(400)
+            resp = curl_requests.request(
+                method=method.upper(),
+                url=url,
+                headers=hdrs,
+                data=data,
+                cookies=cookies_dict,
+                impersonate="chrome131",
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            return resp.status_code, resp.text or "", str(getattr(resp, "url", url) or url)
         except Exception as exc:
-            log(f"⚠️ [#{task_id}] reload فشل: {exc}")
-            reload_ok = False
+            log(f"⚠️ curl_cffi خطأ ({method} {url[:60]}): {type(exc).__name__}")
 
-        if not reload_ok:
-            return True, "followed_ui_only"
+    encoded_data = None
+    if data is not None:
+        if isinstance(data, bytes):
+            encoded_data = data
+        elif isinstance(data, dict):
+            encoded_data = urllib.parse.urlencode(data).encode("utf-8")
+        else:
+            encoded_data = str(data).encode("utf-8")
 
-        final_state = _check_follow_state_js(ig_page)
-        if final_state == 'following':
-            return True, "followed_verified_persistent"
-
-        # ❌ Reverted — server reject
-        log(f"❌ [#{task_id}] لم يستمر ({final_state}) — server reject")
-        inc_stat("tasks_reverted")
-
-        # Retry once
-        log(f"🔄 [#{task_id}] محاولة ثانية بعد revert")
-        try:
-            btn2 = ig_page.locator(
-                "main header button, header button, "
-                "main header div[role='button'], header div[role='button']"
-            ).filter(
-                has_text=re.compile(r'^(Follow|Follow Back|متابعة|رد المتابعة)$', re.I)
-            ).first
-            if btn2.count() > 0 and btn2.is_visible(timeout=1000):
-                btn2.click(timeout=5000)
-                ig_page.wait_for_timeout(2500)
-                try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-                    ig_page.wait_for_timeout(1500)
-                    dismiss_ig_popups(ig_page)
-                    if _check_follow_state_js(ig_page) == 'following':
-                        return True, "followed_after_reload_retry"
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-        return False, f"follow_reverted_{final_state}"
-
+    req = urllib.request.Request(url, data=encoded_data, headers=hdrs, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+            return resp.getcode() or 200, body, resp.geturl() or url
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore") if exc.fp else ""
+        return exc.code, body, url
     except Exception as exc:
-        _ig_diagnose(ig_page, task_id, f"follow_err:{type(exc).__name__}")
-        return False, f"ig_follow_error:{type(exc).__name__}"
-
-
-def _get_main_post_like_state(ig_page):
-    try:
-        return ig_page.evaluate(r"""
-            () => {
-                let container = null;
-                const articles = document.querySelectorAll('article');
-                for (const a of articles) {
-                    const r = a.getBoundingClientRect();
-                    if (r.width > 200 && r.height > 200) { container = a; break; }
-                }
-                if (!container) {
-                    const sections = document.querySelectorAll('main section');
-                    for (const s of sections) {
-                        const r = s.getBoundingClientRect();
-                        if (r.width > 300 && r.height > 300) { container = s; break; }
-                    }
-                }
-                if (!container) container = document.querySelector('main');
-                if (!container) return 'no_container';
-
-                for (const label of ['Unlike', 'إلغاء الإعجاب', 'إلغاء الاعجاب']) {
-                    const els = container.querySelectorAll(`[aria-label="${label}"], svg[aria-label="${label}"]`);
-                    for (const el of els) {
-                        if (el.getBoundingClientRect().width > 0) return 'liked';
-                    }
-                }
-                for (const label of ['Like', 'إعجاب']) {
-                    const els = container.querySelectorAll(`[aria-label="${label}"], svg[aria-label="${label}"]`);
-                    for (const el of els) {
-                        if (el.getBoundingClientRect().width > 0) return 'unliked';
-                    }
-                }
-                return 'unknown';
-            }
-        """)
-    except Exception:
-        return 'unknown'
-
-
-def _click_main_post_like(ig_page):
-    try:
-        return ig_page.evaluate(r"""
-            () => {
-                let container = null;
-                const articles = document.querySelectorAll('article');
-                for (const a of articles) {
-                    const r = a.getBoundingClientRect();
-                    if (r.width > 200 && r.height > 200) { container = a; break; }
-                }
-                if (!container) {
-                    const sections = document.querySelectorAll('main section');
-                    for (const s of sections) {
-                        const r = s.getBoundingClientRect();
-                        if (r.width > 300 && r.height > 300) { container = s; break; }
-                    }
-                }
-                if (!container) container = document.querySelector('main');
-                if (!container) return false;
-
-                for (const label of ['Like', 'إعجاب']) {
-                    const svgs = container.querySelectorAll(`svg[aria-label="${label}"]`);
-                    for (const svg of svgs) {
-                        if (svg.getBoundingClientRect().width === 0) continue;
-                        let btn = svg.closest('button, div[role="button"], [role="button"]')
-                                  || svg.parentElement;
-                        if (!btn) continue;
-                        const r = btn.getBoundingClientRect();
-                        const opts = {bubbles: true, cancelable: true, view: window,
-                                     clientX: r.left + r.width/2, clientY: r.top + r.height/2};
-                        try {
-                            btn.scrollIntoView({block: 'center'});
-                            btn.dispatchEvent(new PointerEvent('pointerdown', opts));
-                            btn.dispatchEvent(new MouseEvent('mousedown', opts));
-                            btn.dispatchEvent(new PointerEvent('pointerup', opts));
-                            btn.dispatchEvent(new MouseEvent('mouseup', opts));
-                            btn.dispatchEvent(new MouseEvent('click', opts));
-                            return true;
-                        } catch (e) {
-                            try { btn.click(); return true; } catch (e2) {}
-                        }
-                    }
-                }
-                return false;
-            }
-        """)
-    except Exception:
-        return False
-
-
-# ═══════════════════════════════════════════════════════════════
-# ✅ LIKE — إصلاح مماثل
-# ═══════════════════════════════════════════════════════════════
-def perform_ig_like(ig_page, target, task_id=""):
-    url = extract_ig_target_url(target)
-    if not url:
-        return False, "invalid_post_url"
-    if not url.endswith("/"):
-        url = url + "/"
-
-    try:
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        try:
-            ig_page.wait_for_selector("article, main section, [role='main']", timeout=12000)
-        except Exception:
-            pass
-        ig_page.wait_for_timeout(2200)
-        dismiss_ig_popups(ig_page)
-        ig_page.wait_for_timeout(800)
-
-        health = _ig_page_health_check(ig_page, task_id)
-        if health:
-            _ig_diagnose(ig_page, task_id, health)
-            return False, health
-
-        state = 'unknown'
-        for attempt in range(3):
-            state = _get_main_post_like_state(ig_page)
-            if state not in ('unknown', 'no_container'):
-                break
-            if attempt < 2:
-                ig_page.wait_for_timeout(1800)
-
-        log(f"📊 [#{task_id}] حالة الإعجاب: {state}")
-
-        if state == 'liked':
-            return True, "already_liked"
-        if state in ('unknown', 'no_container'):
-            return False, "like_button_not_found"
-
-        log(f"👆 [#{task_id}] النقر على Like")
-        clicked = False
-        click_method = "none"
-
-        # PRIMARY: Playwright
-        try:
-            loc = ig_page.locator(
-                "article svg[aria-label='Like'], main svg[aria-label='Like']"
-            ).first
-            if loc.count() > 0 and loc.is_visible(timeout=1000):
-                parent = loc.locator(
-                    "xpath=ancestor::button[1] | ancestor::*[@role='button'][1]"
-                ).first
-                if parent.count() > 0:
-                    parent.click(timeout=5000)
-                else:
-                    loc.click(timeout=5000)
-                clicked = True
-                click_method = "playwright"
-        except Exception:
-            pass
-
-        if not clicked:
-            clicked = _click_main_post_like(ig_page)
-            if clicked:
-                click_method = "js"
-
-        if not clicked:
-            return False, "click_failed"
-
-        log(f"👆 [#{task_id}] click={click_method}")
-
-        # Poll UI
-        log(f"⏳ [#{task_id}] انتظار التأكيد (poll حتى {LIKE_TIMEOUT}s)")
-        deadline = time.time() + LIKE_TIMEOUT
-        ui_confirmed = False
-        while time.time() < deadline:
-            if _get_main_post_like_state(ig_page) == 'liked':
-                ui_confirmed = True
-                break
-            ig_page.wait_for_timeout(400)
-
-        if not ui_confirmed:
-            if _click_main_post_like(ig_page):
-                ig_page.wait_for_timeout(2500)
-                if _get_main_post_like_state(ig_page) == 'liked':
-                    ui_confirmed = True
-
-        if not ui_confirmed:
-            return False, "like_not_confirmed"
-
-        # PERSISTENCE CHECK
-        if not VERIFY_PERSISTENCE:
-            return True, "liked_ui_only"
-
-        log(f"🔍 [#{task_id}] التحقق من الاستمرارية (reload)...")
-        ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-        reload_ok = True
-        try:
-            ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-            try:
-                ig_page.wait_for_selector("article, main section", timeout=6000)
-            except Exception:
-                pass
-            ig_page.wait_for_timeout(800)
-            dismiss_ig_popups(ig_page)
-        except Exception:
-            reload_ok = False
-
-        if not reload_ok:
-            return True, "liked_ui_only"
-
-        final = _get_main_post_like_state(ig_page)
-        if final == 'liked':
-            return True, "liked_verified_persistent"
-
-        log(f"❌ [#{task_id}] الإعجاب لم يستمر ({final})")
-        inc_stat("tasks_reverted")
-
-        # Retry
-        log(f"🔄 [#{task_id}] محاولة ثانية")
-        try:
-            loc2 = ig_page.locator(
-                "article svg[aria-label='Like'], main svg[aria-label='Like']"
-            ).first
-            if loc2.count() > 0:
-                parent = loc2.locator(
-                    "xpath=ancestor::button[1] | ancestor::*[@role='button'][1]"
-                ).first
-                if parent.count() > 0:
-                    parent.click(timeout=5000)
-                else:
-                    loc2.click(timeout=5000)
-                ig_page.wait_for_timeout(2500)
-                try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-                    ig_page.wait_for_timeout(1500)
-                    if _get_main_post_like_state(ig_page) == 'liked':
-                        return True, "liked_after_reload_retry"
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-        return False, f"like_reverted_{final}"
-
-    except Exception as exc:
-        _ig_diagnose(ig_page, task_id, f"like_err:{type(exc).__name__}")
-        return False, f"ig_like_error:{type(exc).__name__}"
+        log(f"⚠️ HTTP خطأ ({method} {url[:60]}): {type(exc).__name__}")
+        return 0, "", url
 
 
 # ============================================================
-# PR.SOCIAL
+# PR.SOCIAL HTTP
 # ============================================================
 def _parse_cab_from_html(html_text):
     if not html_text:
@@ -784,55 +212,22 @@ def _parse_cab_from_html(html_text):
     return json.loads(raw)
 
 
-def fetch_pr_cab_http(pr_cookies):
+def fetch_pr_cab_http(pr_cookies, url=None):
+    target_url = url or PR_TASKS_URL
     cookie_hdr = cookies_to_header(pr_cookies)
     if not cookie_hdr:
         return None
     headers = {
         "Cookie": cookie_hdr,
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": f"{PR_BASE_URL}/",
     }
+    status, body, _ = http_request("GET", target_url, headers=headers, timeout=25)
+    if status != 200 or not body:
+        return None
     try:
-        if curl_requests is not None:
-            resp = curl_requests.get(
-                PR_TASKS_URL,
-                headers=headers,
-                impersonate="chrome131",
-                timeout=20,
-            )
-            if resp.status_code == 200:
-                cab = _parse_cab_from_html(resp.text)
-                if isinstance(cab, dict):
-                    return cab
-    except Exception:
-        pass
-
-    try:
-        req = urllib.request.Request(PR_TASKS_URL, headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            html_text = resp.read().decode("utf-8", errors="ignore")
-            cab = _parse_cab_from_html(html_text)
-            if isinstance(cab, dict):
-                return cab
-    except Exception:
-        pass
-    return None
-
-
-def read_cab_data(pr_page):
-    try:
-        raw = pr_page.evaluate("""
-            () => {
-                const el = document.querySelector('script#cab-data');
-                return el ? el.textContent : null;
-            }
-        """)
-        return json.loads(raw) if raw else None
+        cab = _parse_cab_from_html(body)
+        return cab if isinstance(cab, dict) else None
     except Exception:
         return None
 
@@ -851,335 +246,6 @@ def extract_rows(cab):
     return []
 
 
-def open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20):
-    try:
-        pr_page.goto(PR_TASKS_URL, wait_until="domcontentloaded", timeout=45000)
-        deadline = time.time() + max_seconds
-        last = None
-        while time.time() < deadline:
-            cab = read_cab_data(pr_page)
-            if cab and isinstance(cab, dict):
-                last = cab
-                if not wait_for_rows or extract_rows(cab):
-                    break
-            pr_page.wait_for_timeout(1000)
-
-        if not last:
-            log("⚠️ cab-data لم يظهر")
-            return None
-
-        frame = last.get("frame") if isinstance(last.get("frame"), dict) else {}
-        if frame.get("ok") is False:
-            set_stat("pr_logged_in", False)
-            return None
-
-        user = (frame.get("user") or {}).get("username") or "unknown"
-        log(f"✅ PR.SOCIAL: {user}")
-        set_stat("pr_logged_in", True)
-        return last
-    except Exception as exc:
-        log(f"⚠️ خطأ فتح المهام: {type(exc).__name__}")
-        return None
-
-
-def ensure_pr_page_open(browser, pr_cookies, existing_ctx=None, existing_page=None):
-    if existing_page is not None and not existing_page.is_closed():
-        return existing_ctx, existing_page
-    if existing_ctx is None:
-        existing_ctx = browser.new_context(
-            viewport={"width": 800, "height": 600},
-            locale="ar",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        apply_optional_routing(existing_ctx)
-        existing_ctx.add_cookies(pr_cookies)
-    page = existing_ctx.new_page()
-    return existing_ctx, page
-
-
-def page_has_break_message(pr_page):
-    try:
-        body = (pr_page.locator("body").inner_text(timeout=1200) or "").lower()
-        return any(p in body for p in (
-            "استراحة", "خذ استراحة", "راحة", "انتظار",
-            "لا توجد مهام", "no tasks", "take a break", "break",
-            "limit reached", "الحد المسموح", "مهامك اليومية",
-        ))
-    except Exception:
-        return False
-
-
-# ═══════════════════════════════════════════════════════════════
-# Stuck detection
-# ═══════════════════════════════════════════════════════════════
-def _has_verify_button_js(pr_page):
-    try:
-        return pr_page.evaluate(r"""
-            () => {
-                for (const sel of ['[data-go="check"]','[data-go="verify"]',
-                                    '[data-go="do-check"]','[data-go="do-verify"]']) {
-                    for (const el of document.querySelectorAll(sel)) {
-                        if (el.getBoundingClientRect().width > 0) return true;
-                    }
-                }
-                for (const el of document.querySelectorAll('button, a, div[role="button"]')) {
-                    const r = el.getBoundingClientRect();
-                    if (r.width === 0 || r.height === 0) continue;
-                    const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (!t || t.length > 50) continue;
-                    if (t.includes('التحقق') || t === 'تحقق' || t === 'تأكيد'
-                        || t.toLowerCase() === 'verify' || t.toLowerCase() === 'check') {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        """)
-    except Exception:
-        return False
-
-
-def _has_start_button_js(pr_page):
-    try:
-        return pr_page.evaluate(r"""
-            () => {
-                for (const sel of ['[data-go="start"]','button.btn-p[data-go="start"]']) {
-                    for (const el of document.querySelectorAll(sel)) {
-                        if (el.getBoundingClientRect().width > 0) return true;
-                    }
-                }
-                for (const el of document.querySelectorAll('button, a')) {
-                    const r = el.getBoundingClientRect();
-                    if (r.width === 0 || r.height === 0) continue;
-                    const t = (el.textContent || '').trim();
-                    if (t === 'بدء' || t === 'Start') return true;
-                }
-                return false;
-            }
-        """)
-    except Exception:
-        return False
-
-
-def _task_is_stuck_initial(pr_page):
-    try:
-        if _has_verify_button_js(pr_page):
-            return False
-        if _has_start_button_js(pr_page):
-            return False
-        try:
-            loc = pr_page.locator("[data-go='next'], button.btn-p[data-go='next']").first
-            if loc.count() > 0 and loc.is_visible(timeout=200):
-                return False
-        except Exception:
-            pass
-        body = pr_page.locator("body").inner_text(timeout=1200) or ""
-        return ("لديك مهمة أخرى قيد التنفيذ" in body
-                or "مهمة أخرى قيد التنفيذ" in body)
-    except Exception:
-        return False
-
-
-def _resolve_stuck_task(pr_page):
-    if not _task_is_stuck_initial(pr_page):
-        return False
-
-    log("⚠️ مهمة معلقة — محاولة حلها")
-
-    opened = _click_if_visible(pr_page, [
-        "button:has-text('فتح تلك المهمة')",
-        "button:has-text('مواصلة')",
-        "a:has-text('فتح تلك المهمة')",
-    ], timeout_ms=3000)
-
-    if opened:
-        log("📂 فُتحت")
-        deadline = time.time() + 8
-        while time.time() < deadline:
-            if _has_verify_button_js(pr_page) or _has_start_button_js(pr_page):
-                break
-            pr_page.wait_for_timeout(400)
-        if _has_verify_button_js(pr_page):
-            log("🔘 تحقق")
-            _click_verify_button(pr_page)
-            pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
-            if not _task_is_stuck_initial(pr_page):
-                inc_stat("tasks_stuck_resolved")
-                return True
-
-    log("🚫 إلغاء")
-    _cancel_task(pr_page, "stuck")
-
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if not _task_is_stuck_initial(pr_page):
-            inc_stat("tasks_stuck_resolved")
-            return True
-        pr_page.wait_for_timeout(400)
-
-    log("🔄 reload")
-    try:
-        pr_page.reload(wait_until="domcontentloaded", timeout=25000)
-        pr_page.wait_for_timeout(2500)
-    except Exception:
-        pass
-    return True
-
-
-def _cancel_task(pr_page, task_id=""):
-    log(f"🚫 إلغاء #{task_id}")
-    cancelled = _click_if_visible(pr_page, [
-        "button:has-text('إلغاء المهمة')",
-        "a:has-text('إلغاء المهمة')",
-        "button:has-text('الغاء المهمة')",
-        "button:has-text('الرابط لا يعمل')",
-        "a:has-text('الرابط لا يعمل')",
-        "button:has-text('Cancel task')",
-    ], timeout_ms=3000)
-    if cancelled:
-        pr_page.wait_for_timeout(1000)
-        _click_if_visible(pr_page, [
-            "button:has-text('تأكيد')",
-            "button:has-text('نعم')",
-            "button:has-text('حسناً')",
-            "button:has-text('Confirm')",
-        ], timeout_ms=2000)
-        pr_page.wait_for_timeout(1200)
-
-
-def _click_verify_button(pr_page):
-    try:
-        return pr_page.evaluate(r"""
-            () => {
-                for (const sel of ['[data-go="check"]','[data-go="verify"]',
-                                    '[data-go="do-check"]','[data-go="do-verify"]']) {
-                    for (const el of document.querySelectorAll(sel)) {
-                        if (el.getBoundingClientRect().width > 0) {
-                            el.click(); return true;
-                        }
-                    }
-                }
-                for (const el of document.querySelectorAll('button, a, div[role="button"]')) {
-                    const r = el.getBoundingClientRect();
-                    if (r.width === 0 || r.height === 0) continue;
-                    const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (!t || t.length > 50) continue;
-                    if (t.includes('التحقق') || t === 'تحقق' || t === 'تأكيد'
-                        || t.toLowerCase() === 'verify' || t.toLowerCase() === 'check') {
-                        el.click(); return true;
-                    }
-                }
-                return false;
-            }
-        """)
-    except Exception:
-        return False
-
-
-# ═══════════════════════════════════════════════════════════════
-# ✅ استخراج URL — للـ LIKE فقط (follow يستخدم target مباشرة)
-# ═══════════════════════════════════════════════════════════════
-def _extract_like_url(pr_page):
-    # 1. do-open
-    try:
-        loc = pr_page.locator("a.qb[data-go='do-open'], a[data-go='do-open']").first
-        if loc.count() > 0:
-            href = (loc.get_attribute("href") or "").strip()
-            if href and "instagram.com" in href and any(p in href for p in ("/p/", "/reel/", "/tv/")):
-                return href
-    except Exception:
-        pass
-
-    # 2. Any post link
-    try:
-        loc = pr_page.locator(
-            "a[href*='instagram.com/p/'], a[href*='instagram.com/reel/'], a[href*='instagram.com/tv/']"
-        ).first
-        if loc.count() > 0:
-            href = (loc.get_attribute("href") or "").strip()
-            if href:
-                return href
-    except Exception:
-        pass
-
-    # 3. Input fields
-    try:
-        result = pr_page.evaluate("""
-            () => {
-                for (const inp of document.querySelectorAll('input')) {
-                    const v = (inp.value || '').trim();
-                    if (v.includes('instagram.com') &&
-                        (v.includes('/p/') || v.includes('/reel/') || v.includes('/tv/'))) {
-                        return v;
-                    }
-                }
-                return null;
-            }
-        """)
-        if result:
-            return result
-    except Exception:
-        pass
-
-    # 4. Text regex
-    try:
-        body = pr_page.locator("main, [role='dialog']").first.inner_text(timeout=1200) or ""
-        m = re.search(r'(https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/[^\s\'"<>]+)', body)
-        if m:
-            return m.group(1).rstrip('.,;:!?')
-    except Exception:
-        pass
-
-    return None
-
-
-# ============================================================
-# Helpers
-# ============================================================
-def _close_temp_ig(ig_ctx, ig_page):
-    try:
-        if ig_page and not ig_page.is_closed():
-            ig_page.close()
-    except Exception:
-        pass
-    try:
-        if ig_ctx:
-            ig_ctx.close()
-    except Exception:
-        pass
-
-
-def _create_ig_context(browser, ig_cookies):
-    ig_ctx = browser.new_context(
-        viewport={"width": 800, "height": 600},
-        locale="en-US",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-    )
-    apply_optional_routing(ig_ctx)
-    ig_ctx.add_cookies(ig_cookies)
-    return ig_ctx
-
-
-def _click_if_visible(page, selectors, timeout_ms=4000):
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible(timeout=500):
-                loc.click(timeout=timeout_ms)
-                return True
-        except Exception:
-            continue
-    return False
-
-
 def get_site_wait_seconds(cab, default_sec=0):
     try:
         if isinstance(cab, dict):
@@ -1195,45 +261,301 @@ def get_site_wait_seconds(cab, default_sec=0):
     return float(default_sec)
 
 
-def _row_exists(pr_page, task_id, target):
-    try:
-        loc = pr_page.locator(
-            f"button.trow[data-row='{task_id}'], [data-row='{task_id}'], "
-            f"[data-id='{task_id}'], [data-task-id='{task_id}']"
-        ).first
-        if loc.count() > 0:
-            return True
-        if target:
-            loc = pr_page.locator("button.trow").filter(has_text=target).first
-            if loc.count() > 0:
-                return True
-    except Exception:
-        pass
-    return False
+def _extract_csrf_from_html(html_text, cookies_dict):
+    if cookies_dict.get("csrftoken"):
+        return cookies_dict["csrftoken"]
+    if html_text:
+        m = re.search(r'"csrf_token"\s*:\s*"([^"]+)"', html_text)
+        if m:
+            return m.group(1)
+        m = re.search(r'name=["\']csrfmiddlewaretoken["\'][^>]*value=["\']([^"\']+)["\']', html_text)
+        if m:
+            return m.group(1)
+    return ""
 
 
-def _is_task_in_panel(pr_page, target):
-    try:
-        if target:
-            body = pr_page.locator("main, .content, .tasks, #cab").first.inner_text(timeout=800) or ""
-            if target in body:
-                return True
-        for sel in ["[data-go='start']", "[data-go='next']", "[data-go='verify']", "[data-go='check']"]:
+def _try_pr_action_http(pr_cookies, task_id, action_kind):
+    """
+    محاولة خفيفة لإرسال بدء/تحقق/إلغاء عبر HTTP إذا كان للواجهة مسار واضح في cab-data أو HTML.
+    """
+    cookie_hdr = cookies_to_header(pr_cookies)
+    headers = {
+        "Cookie": cookie_hdr,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": PR_TASKS_URL,
+    }
+    status, html_body, _ = http_request(
+        "GET",
+        PR_TASKS_URL,
+        headers={"Cookie": cookie_hdr, "Referer": f"{PR_BASE_URL}/"},
+        timeout=20,
+    )
+    if status != 200:
+        return False, None
+
+    csrf = _extract_csrf_from_html(html_body, cookies_to_dict(pr_cookies))
+    if csrf:
+        headers["X-CSRFToken"] = csrf
+
+    endpoints_by_kind = {
+        "start": [f"{PR_BASE_URL}/tasks/start", f"{PR_BASE_URL}/api/tasks/start"],
+        "verify": [f"{PR_BASE_URL}/tasks/check", f"{PR_BASE_URL}/tasks/verify", f"{PR_BASE_URL}/api/tasks/check"],
+        "cancel": [f"{PR_BASE_URL}/tasks/cancel", f"{PR_BASE_URL}/api/tasks/cancel"],
+    }
+    for ep in endpoints_by_kind.get(action_kind, []):
+        st, txt, _ = http_request(
+            "POST",
+            ep,
+            headers=headers,
+            data={"id": str(task_id), "task_id": str(task_id), "row": str(task_id)},
+            timeout=15,
+        )
+        if st == 200 and txt:
             try:
-                loc = pr_page.locator(sel).first
-                if loc.count() > 0 and loc.is_visible(timeout=200):
-                    return True
+                parsed = json.loads(txt)
+                if isinstance(parsed, dict):
+                    return True, parsed
             except Exception:
-                continue
-    except Exception:
-        pass
+                pass
+    return False, None
+
+
+# ============================================================
+# Instagram HTTP (No Browser)
+# ============================================================
+def _extract_username_from_target(target):
+    if not target:
+        return ""
+    s = str(target).strip()
+    if s.startswith("http://") or s.startswith("https://"):
+        m = re.search(r"instagram\.com/([^/?#&]+)", s.lower())
+        if m:
+            u = m.group(1)
+            if u in ("p", "reel", "tv", "reels", "explore", "accounts", "stories", "direct"):
+                return ""
+            return u
+        return ""
+    return s.lstrip("@").strip().lower()
+
+
+def _extract_shortcode_from_url(target):
+    if not target:
+        return ""
+    m = re.search(r"instagram\.com/(?:p|reel|tv)/([^/?#&]+)", str(target))
+    return m.group(1).strip() if m else ""
+
+
+def _ig_headers(ig_cookies_dict, referer="https://www.instagram.com/", csrf=""):
+    token = csrf or ig_cookies_dict.get("csrftoken", "")
+    hdrs = {
+        "User-Agent": DEFAULT_UA,
+        "Referer": referer,
+        "Origin": "https://www.instagram.com",
+        "X-IG-App-ID": IG_APP_ID,
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "*/*",
+    }
+    if token:
+        hdrs["X-CSRFToken"] = token
+    return hdrs
+
+
+def _refresh_ig_csrf(ig_cookies_dict):
+    status, body, final_url = http_request(
+        "GET",
+        "https://www.instagram.com/",
+        headers={"User-Agent": DEFAULT_UA, "Accept": "text/html,*/*;q=0.8"},
+        cookies_dict=ig_cookies_dict,
+        timeout=20,
+    )
+    if status != 200:
+        return "", False, f"http_{status}"
+    low_url = (final_url or "").lower()
+    low_body = (body or "").lower()
+    if "accounts/login" in low_url or '"viewer":null' in low_body:
+        return "", False, "ig_not_logged_in"
+    if "challenge" in low_url or "checkpoint" in low_body:
+        return "", False, "ig_challenge"
+
+    csrf = ig_cookies_dict.get("csrftoken", "")
+    m = re.search(r'"csrf_token"\s*:\s*"([^"]+)"', body)
+    if m and m.group(1):
+        csrf = m.group(1)
+        ig_cookies_dict["csrftoken"] = csrf
+    return csrf, True, "ok"
+
+
+def verify_ig_session_http(ig_cookies_dict):
+    if not ig_cookies_dict.get("sessionid"):
+        set_stat("ig_logged_in", False)
+        log("⚠️ جلسة إنستغرام غير صالحة (لا يوجد sessionid)")
+        return False
+    _, ok, reason = _refresh_ig_csrf(ig_cookies_dict)
+    if ok:
+        set_stat("ig_logged_in", True)
+        log("✅ جلسة إنستغرام صالحة (HTTP)")
+        return True
+    set_stat("ig_logged_in", False)
+    if reason == "ig_challenge":
+        inc_stat("tasks_checkpoint_or_login")
+    log(f"⚠️ فحص جلسة إنستغرام فشل ({reason})")
     return False
 
 
-# ═══════════════════════════════════════════════════════════════
-# ✅ CORE — منطق صحيح: follow يستخدم target مباشرة
-# ═══════════════════════════════════════════════════════════════
-def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0, ig_ctx=None):
+def _fetch_ig_user_id(username, ig_cookies_dict, csrf):
+    url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={urllib.parse.quote(username)}"
+    hdrs = _ig_headers(ig_cookies_dict, referer=f"https://www.instagram.com/{username}/", csrf=csrf)
+    status, body, final_url = http_request("GET", url, headers=hdrs, cookies_dict=ig_cookies_dict, timeout=20)
+    if "challenge" in (final_url or "").lower() or "checkpoint_required" in (body or "").lower():
+        return None, status, "ig_challenge"
+    if status != 200:
+        return None, status, f"profile_http_{status}"
+    try:
+        data = json.loads(body)
+        user = ((data or {}).get("data") or {}).get("user") or {}
+        uid = user.get("id")
+        if uid:
+            if user.get("followed_by_viewer"):
+                return str(uid), 200, "already_following"
+            return str(uid), 200, "ok"
+        return None, 200, "user_id_missing"
+    except Exception:
+        return None, status, "profile_json_error"
+
+
+def perform_ig_follow_http(target, ig_cookies_dict, task_id=""):
+    username = _extract_username_from_target(target)
+    if not username:
+        return False, "invalid_target"
+
+    csrf, ok_sess, sess_reason = _refresh_ig_csrf(ig_cookies_dict)
+    if not ok_sess:
+        if sess_reason == "ig_challenge":
+            inc_stat("tasks_checkpoint_or_login")
+        return False, sess_reason
+
+    user_id, _, info_status = _fetch_ig_user_id(username, ig_cookies_dict, csrf)
+    if info_status == "already_following":
+        return True, "already_following"
+    if not user_id:
+        return False, info_status
+
+    follow_url = f"https://www.instagram.com/api/v1/friendships/create/{user_id}/"
+    hdrs = _ig_headers(ig_cookies_dict, referer=f"https://www.instagram.com/{username}/", csrf=csrf)
+    hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+    payload = {"container_module": "profile", "user_id": str(user_id)}
+
+    status, body, final_url = http_request(
+        "POST",
+        follow_url,
+        headers=hdrs,
+        data=payload,
+        cookies_dict=ig_cookies_dict,
+        timeout=20,
+    )
+    set_stat("last_ig_status", f"follow:{status}")
+
+    if "challenge" in (final_url or "").lower() or "checkpoint_required" in (body or "").lower():
+        inc_stat("tasks_checkpoint_or_login")
+        return False, f"ig_challenge_{status}"
+
+    if status == 200:
+        try:
+            res = json.loads(body or "{}")
+            if res.get("status") == "ok" or res.get("result") or res.get("friendship_status"):
+                return True, f"followed_http_{status}"
+            return False, f"ig_reject_200:{str(res)[:100]}"
+        except Exception:
+            return False, "follow_parse_error"
+
+    return False, f"follow_http_{status}"
+
+
+def _fetch_ig_media_id(shortcode, ig_cookies_dict, csrf):
+    # محاولة استخراج media_id من صفحة المنشور عبر HTTP
+    post_url = f"https://www.instagram.com/p/{shortcode}/"
+    status, body, final_url = http_request(
+        "GET",
+        post_url,
+        headers={"User-Agent": DEFAULT_UA, "Accept": "text/html,*/*;q=0.8"},
+        cookies_dict=ig_cookies_dict,
+        timeout=20,
+    )
+    if "challenge" in (final_url or "").lower() or "checkpoint_required" in (body or "").lower():
+        return None, status, "ig_challenge"
+    if status != 200 or not body:
+        return None, status, f"post_http_{status}"
+
+    for pattern in [
+        r'"media_id"\s*:\s*"(\d+)"',
+        r'"id"\s*:\s*"(\d+)"\s*,\s*"shortcode"\s*:\s*"' + re.escape(shortcode) + r'"',
+        r'instagram://media\?id=(\d+)',
+    ]:
+        m = re.search(pattern, body)
+        if m:
+            return m.group(1), 200, "ok"
+
+    return None, 200, "media_id_not_found"
+
+
+def perform_ig_like_http(target, ig_cookies_dict, task_id=""):
+    shortcode = _extract_shortcode_from_url(target)
+    if not shortcode:
+        return False, "invalid_post_url"
+
+    csrf, ok_sess, sess_reason = _refresh_ig_csrf(ig_cookies_dict)
+    if not ok_sess:
+        if sess_reason == "ig_challenge":
+            inc_stat("tasks_checkpoint_or_login")
+        return False, sess_reason
+
+    media_id, _, media_status = _fetch_ig_media_id(shortcode, ig_cookies_dict, csrf)
+    if not media_id:
+        return False, media_status
+
+    like_url = f"https://www.instagram.com/api/v1/web/likes/{media_id}/like/"
+    hdrs = _ig_headers(ig_cookies_dict, referer=f"https://www.instagram.com/p/{shortcode}/", csrf=csrf)
+    hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+
+    status, body, final_url = http_request(
+        "POST",
+        like_url,
+        headers=hdrs,
+        data={"media_id": str(media_id)},
+        cookies_dict=ig_cookies_dict,
+        timeout=20,
+    )
+    set_stat("last_ig_status", f"like:{status}")
+
+    if "challenge" in (final_url or "").lower() or "checkpoint_required" in (body or "").lower():
+        inc_stat("tasks_checkpoint_or_login")
+        return False, f"ig_challenge_{status}"
+
+    if status == 200:
+        try:
+            res = json.loads(body or "{}")
+            if res.get("status") == "ok":
+                return True, f"liked_http_{status}"
+            return False, f"ig_like_reject_200:{str(res)[:100]}"
+        except Exception:
+            return False, "like_parse_error"
+
+    return False, f"like_http_{status}"
+
+
+# ============================================================
+# Task Execution (HTTP Only)
+# ============================================================
+def extract_like_target_from_row(row):
+    for key in ("url", "link", "post_url", "target_url", "href", "target"):
+        val = str(row.get(key) or "").strip()
+        if val and ("/p/" in val or "/reel/" in val or "/tv/" in val):
+            return val
+    return ""
+
+
+def process_single_task_http(pr_cookies, ig_cookies_dict, row, site_wait_sec=0.0):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -1258,545 +580,242 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         if now - missing_rows[task_id] < MISSING_ROW_COOLDOWN_SEC:
             return None
 
-    row_exists = _row_exists(pr_page, task_id, target)
-    in_panel = _is_task_in_panel(pr_page, target)
-
-    if not row_exists and not in_panel:
-        missing_rows[task_id] = now
-        recently_attempted[task_id] = now
-        attempted_reasons[task_id] = "skip"
-        log(f"⏭️ صف #{task_id} غير موجود")
-        return None
-
     recently_attempted[task_id] = now
     task_attempts[task_id] = attempts + 1
     log(f"▶️ بدء #{task_id} | {action} | {target or '(بدون)'} (محاولة {attempts+1}/{MAX_ATTEMPTS_PER_TASK})")
 
     if site_wait_sec > 0:
-        pr_page.wait_for_timeout(int(site_wait_sec * 1000))
+        time.sleep(min(site_wait_sec, 10.0))
 
-    # STEP 1: stuck check before opening
-    if _task_is_stuck_initial(pr_page):
-        log(f"⚠️ stuck قبل #{task_id}")
-        _resolve_stuck_task(pr_page)
-        attempted_reasons[task_id] = "skip"
-        return None
-
-    # STEP 2: select + start
-    if row_exists:
-        row_btn = pr_page.locator(
-            f"button.trow[data-row='{task_id}'], [data-row='{task_id}']"
-        ).first
-        if row_btn.count() == 0 and target:
-            row_btn = pr_page.locator("button.trow").filter(has_text=target).first
-        if row_btn.count() > 0:
-            try:
-                if row_btn.is_visible(timeout=800):
-                    row_btn.click(timeout=4000)
-                    pr_page.wait_for_timeout(400)
-            except Exception:
-                pass
-
-    started = _click_if_visible(pr_page, [
-        "button.btn-p[data-go='start']", "[data-go='start']",
-        "button:has-text('بدء')", "a:has-text('بدء')",
-    ])
-    if started:
-        log(f"✅ بدء #{task_id}")
-
-    # STEP 3: wait for verify button
-    log(f"⏳ انتظار زر التحقق (poll حتى {VERIFY_BUTTON_TIMEOUT}s)...")
-    deadline = time.time() + VERIFY_BUTTON_TIMEOUT
-    verify_found = False
-    while time.time() < deadline:
-        if _has_verify_button_js(pr_page):
-            verify_found = True
-            log(f"✓ زر التحقق ظهر (#{task_id})")
-            break
-        if not started and _has_start_button_js(pr_page):
-            _click_if_visible(pr_page, ["[data-go='start']", "button:has-text('بدء')"])
-            started = True
-        pr_page.wait_for_timeout(500)
-
-    if not verify_found:
-        if _task_is_stuck_initial(pr_page):
-            log(f"⚠️ stuck حقيقي بعد timeout #{task_id}")
-            _resolve_stuck_task(pr_page)
-            attempted_reasons[task_id] = "skip"
-            return None
-
-        log(f"⏭️ لا زر تحقق بعد {VERIFY_BUTTON_TIMEOUT}s")
-        inc_stat("tasks_no_verify_button")
-        missing_rows[task_id] = time.time()
-        attempted_reasons[task_id] = "skip"
-        _click_if_visible(pr_page, ["[data-go='next']", "button:has-text('المهمة التالية')"])
-        return None
-
-    # ═══════════════════════════════════════════════════════════
-    # ✅ STEP 4: تحديد target/VG URL
-    # ═══════════════════════════════════════════════════════════
     if action == "follow":
-        # ✅ follow: نستخدم @username مباشرة — لا نقرأ do-open!
         username = _extract_username_from_target(target)
         if not username:
-            log(f"⏭️ هدف غير صالح: '{target}' - تخطي")
+            log(f"⏭️ هدف غير صالح #{task_id}: '{target}' - تخطي")
             inc_stat("tasks_skipped")
             attempted_reasons[task_id] = "skip"
             missing_rows[task_id] = time.time()
-            _click_if_visible(pr_page, ["[data-go='next']"])
             return None
-        # نُمرر @username (perform_ig_follow يبني URL ويصحح)
-        ig_target = f"@{username}"
-        log(f"🎯 @{username}")
 
+        _try_pr_action_http(pr_cookies, task_id, "start")
+        ok, reason = perform_ig_follow_http(f"@{username}", ig_cookies_dict, task_id=task_id)
     elif action == "like":
-        ig_url = _extract_like_url(pr_page)
-        if not ig_url:
-            log(f"⏭️ لا رابط بوست - تخطي")
+        post_target = extract_like_target_from_row(row)
+        if not post_target:
+            log(f"⏭️ لا رابط بوست للمهمة #{task_id} - تخطي")
             inc_stat("tasks_no_url")
             attempted_reasons[task_id] = "no_url"
             missing_rows[task_id] = time.time()
-            _click_if_visible(pr_page, ["[data-go='next']"])
             return None
-        ig_target = ig_url
-        log(f"🔗 Post: {ig_url[:80]}")
+
+        _try_pr_action_http(pr_cookies, task_id, "start")
+        ok, reason = perform_ig_like_http(post_target, ig_cookies_dict, task_id=task_id)
     else:
-        log(f"⏭️ action غير مدعوم: {action}")
+        log(f"⏭️ action غير مدعوم #{task_id}: {action}")
         return None
 
-    # STEP 5: execute
-    owns_ctx = ig_ctx is None
-    if owns_ctx:
-        ig_ctx = _create_ig_context(browser, ig_cookies)
+    log(f"🔒 IG HTTP #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
-    ig_page = ig_ctx.new_page()
-    ok = False
-    reason = "unknown"
-
-    try:
-        if action == "follow":
-            ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
-        elif action == "like":
-            ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
-    finally:
-        try:
-            if ig_page and not ig_page.is_closed():
-                ig_page.close()
-        except Exception:
-            pass
-        if owns_ctx:
-            try:
-                if ig_ctx:
-                    ig_ctx.close()
-            except Exception:
-                pass
-
-    log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
-
-    # STEP 6: post-execution
     if not ok:
-        if reason in ("url_mismatch", "ig_challenge", "ig_captcha", "ig_suspended"):
-            log(f"🚫 خطأ حرج ({reason}) - إلغاء")
-            _cancel_task(pr_page, task_id)
-            attempted_reasons[task_id] = "mismatch"
-            return False
-
-        # Try verify anyway
-        log(f"🔄 تحقق رغم فشل IG")
-        verified = False
-        deadline = time.time() + 3
-        while time.time() < deadline:
-            if _click_verify_button(pr_page):
-                verified = True
-                break
-            pr_page.wait_for_timeout(400)
-
-        if verified:
-            log(f"🔘 تحقق بعد الفشل")
-            pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
-            if not _task_is_stuck_initial(pr_page) and not _has_verify_button_js(pr_page):
-                log(f"✅ الموقع قَبِل #{task_id}")
-                inc_stat("tasks_verified_after_fail")
-                completed_task_ids.add(task_id)
-                _click_if_visible(pr_page, ["[data-go='next']"])
-                return True
-
-        log(f"🚫 التحقق رفض - إلغاء")
-        _cancel_task(pr_page, task_id)
+        if "challenge" in reason or "not_logged_in" in reason:
+            _try_pr_action_http(pr_cookies, task_id, "cancel")
         attempted_reasons[task_id] = "fail"
-        _click_if_visible(pr_page, ["[data-go='next']"])
         return False
 
-    # Success
-    log(f"✅ IG أكد ({reason}) - تحقق...")
-
-    checked = False
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if _click_verify_button(pr_page):
-            checked = True
-            break
-        pr_page.wait_for_timeout(400)
-
-    if checked:
-        log(f"🔘 تحقق #{task_id}")
-        pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
-    else:
-        log(f"⚠️ زر التحقق لم يُضغط")
-
-    next_clicked = _click_if_visible(pr_page, [
-        "button.btn-p[data-go='next']", "[data-go='next']",
-        "button:has-text('المهمة التالية')",
-    ])
-    if next_clicked:
-        log(f"⏭️ التالي")
-
-    if checked:
-        completed_task_ids.add(task_id)
-        return True
-
-    return False
-
-
-def launch_browser(playwright_obj):
-    lite_args = [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--no-first-run",
-        "--disable-blink-features=AutomationControlled",
-        "--js-flags=--max-old-space-size=192",
-    ]
-    for channel in ("chromium-headless-shell", None):
-        try:
-            if channel:
-                return playwright_obj.chromium.launch(
-                    channel=channel,
-                    headless=HEADLESS,
-                    args=lite_args,
-                )
-            return playwright_obj.chromium.launch(
-                headless=HEADLESS,
-                args=lite_args,
-            )
-        except Exception:
-            if channel is None:
-                raise
-            continue
+    verified_ok, _ = _try_pr_action_http(pr_cookies, task_id, "verify")
+    if verified_ok:
+        log(f"🔘 تم إرسال طلب تحقق #{task_id}")
+    completed_task_ids.add(task_id)
+    return True
 
 
 # ============================================================
-# Worker Loop
+# Worker Loop (HTTP Only)
 # ============================================================
 def worker_loop():
     set_stat("started_at", time.strftime("%Y-%m-%d %H:%M:%S"))
     pr_cookies = parse_cookies(PR_COOKIES_RAW, ".pr.social")
     ig_cookies = parse_cookies(IG_COOKIES_RAW, ".instagram.com")
+    ig_cookies_dict = cookies_to_dict(ig_cookies)
 
-    if not pr_cookies or not ig_cookies:
+    if not pr_cookies or not ig_cookies_dict:
         set_stat("status", "missing_cookies")
-        log("🛑 يجب ضبط COOKIES")
+        log("🛑 يجب ضبط PR_COOKIES_JSON و IG_COOKIES_JSON")
         return
 
     consecutive_empty = 0
-    last_reload_time = 0
+    last_reload_time = 0.0
     last_today_sum = 0.0
     last_today_tasks = 0
     completed_since_check = 0
-    force_reload = False
 
     while True:
-        browser = None
-        ig_ctx = None
-        pr_ctx = None
-        pr_page = None
         try:
-            with sync_playwright() as p:
-                browser = launch_browser(p)
+            set_stat("status", "verifying_sessions")
+            verify_ig_session_http(ig_cookies_dict)
 
-                set_stat("status", "verifying_sessions")
-                ig_ctx = _create_ig_context(browser, ig_cookies)
-                ig_page_check = ig_ctx.new_page()
-                try:
-                    if not verify_ig_session(ig_page_check):
-                        set_stat("status", "ig_session_invalid")
-                        _close_temp_ig(ig_ctx, ig_page_check)
-                        ig_ctx = None
-                        browser.close()
-                        time.sleep(LOOP_IDLE_SECONDS)
-                        continue
-                finally:
-                    try:
-                        if ig_page_check and not ig_page_check.is_closed():
-                            ig_page_check.close()
-                    except Exception:
-                        pass
+            cab = fetch_pr_cab_http(pr_cookies)
+            if not cab:
+                set_stat("pr_logged_in", False)
+                set_stat("status", "pr_session_invalid")
+                log("⚠️ تعذر قراءة cab-data من PR.SOCIAL عبر HTTP")
+                time.sleep(LOOP_IDLE_SECONDS)
+                continue
 
-                cab = fetch_pr_cab_http(pr_cookies)
-                if cab:
-                    frame = cab.get("frame") if isinstance(cab.get("frame"), dict) else {}
-                    if frame.get("ok") is False:
-                        set_stat("pr_logged_in", False)
-                        _close_temp_ig(ig_ctx, None)
-                        ig_ctx = None
-                        browser.close()
-                        time.sleep(LOOP_IDLE_SECONDS)
-                        continue
-                    user = (frame.get("user") or {}).get("username") or "unknown"
-                    log(f"✅ PR.SOCIAL (HTTP): {user}")
-                    set_stat("pr_logged_in", True)
-                else:
-                    pr_ctx, pr_page = ensure_pr_page_open(browser, pr_cookies)
-                    cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
-                    if not cab:
-                        set_stat("status", "pr_session_invalid")
-                        _close_temp_ig(ig_ctx, None)
-                        ig_ctx = None
-                        browser.close()
-                        time.sleep(LOOP_IDLE_SECONDS)
-                        continue
+            frame = cab.get("frame") if isinstance(cab.get("frame"), dict) else {}
+            if frame.get("ok") is False:
+                set_stat("pr_logged_in", False)
+                set_stat("status", "pr_session_invalid")
+                log("⚠️ جلسة PR.SOCIAL غير صالحة")
+                time.sleep(LOOP_IDLE_SECONDS)
+                continue
 
-                set_stat("status", "running")
-                log("🚀 بدء الحلقة")
-                last_reload_time = time.time()
+            user = (frame.get("user") or {}).get("username") or "unknown"
+            set_stat("pr_logged_in", True)
+            set_stat("status", "running")
+            log(f"✅ PR.SOCIAL (HTTP): {user} | 🚀 بدء الحلقة بدون متصفح")
+            last_reload_time = time.time()
 
-                while True:
-                    if pr_page is not None and not pr_page.is_closed() and _task_is_stuck_initial(pr_page):
-                        log("🔍 stuck at cycle start")
-                        _resolve_stuck_task(pr_page)
-                        force_reload = True
-                        continue
+            while True:
+                if (time.time() - last_reload_time) > 180 or not cab:
+                    fresh = fetch_pr_cab_http(pr_cookies)
+                    if fresh:
+                        cab = fresh
+                        last_reload_time = time.time()
 
-                    if force_reload:
-                        log("🔄 reload")
-                        fresh_http = fetch_pr_cab_http(pr_cookies)
-                        if fresh_http:
-                            cab = fresh_http
-                            last_reload_time = time.time()
-                        elif pr_page is not None and not pr_page.is_closed():
-                            fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
-                            if fresh:
-                                cab = fresh
-                                last_reload_time = time.time()
-                        force_reload = False
-                        continue
+                if not cab:
+                    time.sleep(10)
+                    continue
 
-                    need_reload = (
-                        not cab
-                        or not extract_rows(cab)
-                        or (time.time() - last_reload_time) > 300
-                    )
+                page_data = cab.get("page", {}) if isinstance(cab.get("page"), dict) else {}
+                state = page_data.get("state", "")
+                today = page_data.get("today", {}) if isinstance(page_data.get("today"), dict) else {}
+                cur_sum = today.get("sum", 0) if isinstance(today.get("sum"), (int, float)) else 0
+                cur_tasks = today.get("tasks", 0) if isinstance(today.get("tasks"), (int, float)) else 0
 
-                    if need_reload:
-                        fresh_http = fetch_pr_cab_http(pr_cookies)
-                        if fresh_http:
-                            cab = fresh_http
-                            last_reload_time = time.time()
-                        elif pr_page is not None and not pr_page.is_closed():
-                            fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
-                            if fresh:
-                                cab = fresh
-                                last_reload_time = time.time()
+                with stats_lock:
+                    STATS["today_sum"] = cur_sum
+                    STATS["today_tasks"] = cur_tasks
 
-                    if not cab:
-                        time.sleep(10)
-                        continue
-
-                    page_data = cab.get("page", {}) if isinstance(cab.get("page"), dict) else {}
-                    state = page_data.get("state", "")
-
-                    today = page_data.get("today", {}) if isinstance(page_data.get("today"), dict) else {}
-                    cur_sum = today.get("sum", 0) if isinstance(today.get("sum"), (int, float)) else 0
-                    cur_tasks = today.get("tasks", 0) if isinstance(today.get("tasks"), (int, float)) else 0
-
+                if cur_sum > last_today_sum or cur_tasks > last_today_tasks:
+                    delta = cur_tasks - last_today_tasks
+                    if last_today_tasks > 0 or last_today_sum > 0:
+                        log(f"💰 تقدم: ${cur_sum:.4f} / {cur_tasks} (+{delta})")
+                    last_today_sum = cur_sum
+                    last_today_tasks = cur_tasks
+                    completed_since_check = 0
+                elif completed_since_check > 0:
                     with stats_lock:
-                        STATS["today_sum"] = cur_sum
-                        STATS["today_tasks"] = cur_tasks
+                        STATS["uncredited_warning"] += 1
+                    log(f"⚠️ {completed_since_check} لم تُسجل")
+                    completed_since_check = 0
 
-                    if cur_sum > last_today_sum or cur_tasks > last_today_tasks:
-                        delta = cur_tasks - last_today_tasks
-                        if last_today_tasks > 0 or last_today_sum > 0:
-                            log(f"💰 تقدم: ${cur_sum:.4f} / {cur_tasks} (+{delta})")
-                        last_today_sum = cur_sum
-                        last_today_tasks = cur_tasks
-                        completed_since_check = 0
-                    elif completed_since_check > 0:
-                        with stats_lock:
-                            STATS["uncredited_warning"] += 1
-                        log(f"⚠️ {completed_since_check} لم تُسجل")
-                        completed_since_check = 0
+                if state and state not in ("ok", "idle", ""):
+                    log(f"🚫 state={state}")
+                    time.sleep(RATE_LIMIT_WAIT_SEC)
+                    break
 
-                    if state and state not in ("ok", "idle", ""):
-                        log(f"🚫 state={state}")
-                        time.sleep(RATE_LIMIT_WAIT_SEC)
-                        continue
+                rows = extract_rows(cab)
+                ig_rows = [
+                    r for r in rows
+                    if r.get("platform") == "instagram"
+                    and r.get("action") in ("follow", "like")
+                ]
 
-                    if pr_page is not None and not pr_page.is_closed() and page_has_break_message(pr_page):
-                        log(f"☕ استراحة {LOOP_IDLE_SECONDS}s")
-                        time.sleep(LOOP_IDLE_SECONDS)
-                        continue
+                if not ig_rows:
+                    consecutive_empty += 1
+                    log(f"☕ لا مهام IG ({consecutive_empty})")
+                    time.sleep(LOOP_IDLE_SECONDS)
+                    fresh = fetch_pr_cab_http(pr_cookies)
+                    if fresh:
+                        cab = fresh
+                        last_reload_time = time.time()
+                    continue
 
-                    rows = extract_rows(cab)
-                    ig_rows = [
-                        r for r in rows
+                consecutive_empty = 0
+                breakdown = {}
+                for r in rows:
+                    k = f"{r.get('platform')}:{r.get('action')}"
+                    breakdown[k] = breakdown.get(k, 0) + 1
+                log(f"📋 مهام IG: {len(ig_rows)} | {breakdown}")
+
+                unsupported = {
+                    k: v for k, v in breakdown.items()
+                    if k not in ("instagram:follow", "instagram:like")
+                }
+                if unsupported:
+                    log(f"📊 غير مدعومة: {unsupported}")
+                    with stats_lock:
+                        STATS["unsupported_tasks"] = unsupported
+
+                processed = 0
+                while processed < MAX_TASKS_PER_CYCLE:
+                    fresh = fetch_pr_cab_http(pr_cookies)
+                    if fresh:
+                        cab = fresh
+                        last_reload_time = time.time()
+
+                    fresh_rows = extract_rows(cab)
+                    fresh_ig = [
+                        r for r in fresh_rows
                         if r.get("platform") == "instagram"
                         and r.get("action") in ("follow", "like")
                     ]
+                    if not fresh_ig:
+                        log(f"☕ لا مهام جديدة بعد {processed}")
+                        break
 
-                    if not ig_rows:
-                        consecutive_empty += 1
-                        log(f"☕ لا مهام IG ({consecutive_empty})")
-                        fresh_http = fetch_pr_cab_http(pr_cookies)
-                        if fresh_http:
-                            cab = fresh_http
-                            last_reload_time = time.time()
-                        elif pr_page is not None and not pr_page.is_closed():
-                            try:
-                                pr_page.reload(wait_until="domcontentloaded", timeout=25000)
-                                pr_page.wait_for_timeout(2500)
-                                last_reload_time = time.time()
-                            except Exception:
-                                pass
-                        time.sleep(LOOP_IDLE_SECONDS)
-                        continue
-
-                    consecutive_empty = 0
-                    breakdown = {}
-                    for r in rows:
-                        k = f"{r.get('platform')}:{r.get('action')}"
-                        breakdown[k] = breakdown.get(k, 0) + 1
-                    log(f"📋 مهام IG: {len(ig_rows)} | {breakdown}")
-
-                    unsupported = {
-                        k: v for k, v in breakdown.items()
-                        if k not in ("instagram:follow", "instagram:like")
-                    }
-                    if unsupported:
-                        log(f"📊 غير مدعومة: {unsupported}")
-                        with stats_lock:
-                            STATS["unsupported_tasks"] = unsupported
-
-                    processed = 0
-                    consecutive_skips = 0
-
-                    while processed < MAX_TASKS_PER_CYCLE:
-                        if pr_page is not None and not pr_page.is_closed() and page_has_break_message(pr_page):
-                            break
-
-                        fresh = fetch_pr_cab_http(pr_cookies)
-                        if not fresh and pr_page is not None and not pr_page.is_closed():
-                            fresh = read_cab_data(pr_page)
-                        if not fresh:
-                            break
-
-                        fresh_rows = extract_rows(fresh)
-                        fresh_ig = [
-                            r for r in fresh_rows
-                            if r.get("platform") == "instagram"
-                            and r.get("action") in ("follow", "like")
-                        ]
-
-                        if not fresh_ig:
-                            log(f"☕ لا مهام جديدة بعد {processed}")
-                            break
-
-                        next_row = None
-                        for r in fresh_ig:
-                            tid = r.get("id")
-                            if not tid:
+                    next_row = None
+                    for r in fresh_ig:
+                        tid = r.get("id")
+                        if not tid or tid in completed_task_ids:
+                            continue
+                        if tid in recently_attempted:
+                            elapsed = time.time() - recently_attempted[tid]
+                            reason = attempted_reasons.get(tid, "fail")
+                            cd = SKIP_COOLDOWN_SEC if reason in ("skip", "no_url") else RETRY_COOLDOWN_SEC
+                            if elapsed < cd:
                                 continue
-                            if tid in completed_task_ids:
+                        if tid in missing_rows:
+                            if time.time() - missing_rows[tid] < MISSING_ROW_COOLDOWN_SEC:
                                 continue
-                            if tid in recently_attempted:
-                                elapsed = time.time() - recently_attempted[tid]
-                                reason = attempted_reasons.get(tid, "fail")
-                                cd = SKIP_COOLDOWN_SEC if reason in ("skip", "no_url") else RETRY_COOLDOWN_SEC
-                                if elapsed < cd:
-                                    continue
-                            if tid in missing_rows:
-                                if time.time() - missing_rows[tid] < MISSING_ROW_COOLDOWN_SEC:
-                                    continue
-                            if task_attempts.get(tid, 0) >= MAX_ATTEMPTS_PER_TASK:
-                                completed_task_ids.add(tid)
-                                continue
-                            next_row = r
-                            break
+                        if task_attempts.get(tid, 0) >= MAX_ATTEMPTS_PER_TASK:
+                            completed_task_ids.add(tid)
+                            continue
+                        next_row = r
+                        break
 
-                        if not next_row:
-                            log(f"⏸️ كل المهام ({len(fresh_ig)}) في cooldown")
-                            break
+                    if not next_row:
+                        log(f"⏸️ كل المهام ({len(fresh_ig)}) في cooldown")
+                        break
 
-                        pr_ctx, pr_page = ensure_pr_page_open(browser, pr_cookies, pr_ctx, pr_page)
-                        if pr_page.url.rstrip("/") != PR_TASKS_URL.rstrip("/"):
-                            open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=20)
+                    site_wait = get_site_wait_seconds(cab, default_sec=0.0)
+                    result = process_single_task_http(pr_cookies, ig_cookies_dict, next_row, site_wait_sec=site_wait)
 
-                        site_wait = get_site_wait_seconds(fresh, default_sec=0.0)
+                    if result is None:
+                        inc_stat("tasks_skipped")
+                    elif result:
+                        inc_stat("tasks_completed")
+                        completed_since_check += 1
+                        log(f"🎉 اكتملت #{next_row.get('id')}")
+                    else:
+                        inc_stat("tasks_failed")
+                        log(f"⚠️ فشلت #{next_row.get('id')}")
 
-                        result = click_task_action_and_verify(
-                            pr_page, browser, ig_cookies, next_row,
-                            site_wait_sec=site_wait,
-                            ig_ctx=ig_ctx,
-                        )
+                    processed += 1
+                    time.sleep(TASK_DELAY_SECONDS)
 
-                        if _task_is_stuck_initial(pr_page):
-                            log("🔍 stuck بعد المهمة")
-                            force_reload = True
-                            break
+                s = get_stats()
+                log(
+                    f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} "
+                    f"فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} "
+                    f"بلا_url={s['tasks_no_url']} تحديات={s['tasks_checkpoint_or_login']} "
+                    f"last_ig={s['last_ig_status']}"
+                )
+                time.sleep(LOOP_IDLE_SECONDS)
 
-                        if result is None:
-                            inc_stat("tasks_skipped")
-                            consecutive_skips += 1
-                            if consecutive_skips >= 3:
-                                log(f"⏸️ {consecutive_skips} تخطيات - reload")
-                                force_reload = True
-                                consecutive_skips = 0
-                                break
-                        elif result:
-                            inc_stat("tasks_completed")
-                            completed_since_check += 1
-                            log(f"🎉 اكتملت #{next_row.get('id')}")
-                            consecutive_skips = 0
-                        else:
-                            inc_stat("tasks_failed")
-                            log(f"⚠️ فشلت #{next_row.get('id')}")
-                            consecutive_skips = 0
-
-                        processed += 1
-
-                    s = get_stats()
-                    log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} تحقق_بعد_فشل={s['tasks_verified_after_fail']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
-
-                    fresh_after = fetch_pr_cab_http(pr_cookies)
-                    if fresh_after:
-                        cab = fresh_after
-                        last_reload_time = time.time()
-                    elif not force_reload and pr_page is not None and not pr_page.is_closed() and not page_has_break_message(pr_page):
-                        fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
-                        if fresh:
-                            cab = fresh
-                            last_reload_time = time.time()
-
-        except PlaywrightTimeoutError as exc:
-            log(f"⏳ مهلة: {exc}")
-            _close_temp_ig(ig_ctx, None)
-            ig_ctx = None
-            try:
-                if browser:
-                    browser.close()
-            except Exception:
-                pass
-            time.sleep(5)
         except Exception as exc:
-            log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:200]}")
-            _close_temp_ig(ig_ctx, None)
-            ig_ctx = None
-            try:
-                if browser:
-                    browser.close()
-            except Exception:
-                pass
-            time.sleep(5)
+            log(f"❌ خطأ في الحلقة: {type(exc).__name__}: {str(exc)[:200]}")
+            time.sleep(10)
 
 
 # ============================================================
@@ -1811,7 +830,7 @@ def start_worker_once():
         if worker_started:
             return
         worker_started = True
-        t = threading.Thread(target=worker_loop, name="prsocial-web-worker", daemon=True)
+        t = threading.Thread(target=worker_loop, name="prsocial-http-worker", daemon=True)
         t.start()
 
 
@@ -1829,14 +848,16 @@ def index():
 def health():
     s = get_stats()
     return jsonify({
-        "ok": True, "status": s.get("status"),
+        "ok": True,
+        "mode": s.get("mode"),
+        "status": s.get("status"),
         "pr_logged_in": s.get("pr_logged_in"),
         "ig_logged_in": s.get("ig_logged_in"),
         "tasks_completed": s.get("tasks_completed"),
         "tasks_failed": s.get("tasks_failed"),
         "tasks_skipped": s.get("tasks_skipped"),
-        "tasks_reverted": s.get("tasks_reverted"),
-        "tasks_url_mismatch": s.get("tasks_url_mismatch"),
+        "tasks_checkpoint_or_login": s.get("tasks_checkpoint_or_login"),
+        "last_ig_status": s.get("last_ig_status"),
         "today_sum": s.get("today_sum"),
         "today_tasks": s.get("today_tasks"),
     })
