@@ -127,112 +127,6 @@ def parse_cookies(raw_json, default_domain):
     return cookies
 
 
-import gc
-
-LEAN_IG_BLOCK_ASSETS = os.getenv("LEAN_IG_BLOCK_ASSETS", "true").strip().lower() not in ("0", "false", "no")
-LEAN_BLOCK_PR_ASSETS = os.getenv("LEAN_BLOCK_PR_ASSETS", "false").strip().lower() in ("1", "true", "yes")
-MAX_TRACKED_TASKS = max(200, int(os.getenv("MAX_TRACKED_TASKS", "500")))
-
-_ig_reusable_ctx = None
-_ig_reusable_page = None
-_ig_tasks_on_ctx = 0
-
-
-def _trim_tracking_maps():
-    if len(completed_task_ids) > MAX_TRACKED_TASKS:
-        overflow = len(completed_task_ids) - MAX_TRACKED_TASKS
-        for k in list(completed_task_ids)[:overflow]:
-            completed_task_ids.discard(k)
-    for d in (recently_attempted, attempted_reasons, missing_rows, task_attempts):
-        if len(d) > MAX_TRACKED_TASKS:
-            overflow = len(d) - MAX_TRACKED_TASKS
-            for k in list(d.keys())[:overflow]:
-                d.pop(k, None)
-
-
-def _release_memory():
-    _trim_tracking_maps()
-    try:
-        gc.collect()
-    except Exception:
-        pass
-
-
-def _apply_lean_ig_routing(context):
-    if not LEAN_IG_BLOCK_ASSETS and not BLOCK_HEAVY_MEDIA:
-        return
-    blocked_types = {"media"}
-    if LEAN_IG_BLOCK_ASSETS:
-        blocked_types.update({"image", "font"})
-
-    def _lean_handler(route):
-        try:
-            req = route.request
-            rt = req.resource_type
-            url = (req.url or "").lower()
-            # Keep PR.SOCIAL assets untouched unless LEAN_BLOCK_PR_ASSETS is explicitly enabled
-            if "pr.social" in url and not LEAN_BLOCK_PR_ASSETS:
-                route.continue_()
-                return
-            if rt in blocked_types or any(ext in url for ext in (".mp4", ".m4s", ".webm", ".woff2", ".woff")):
-                route.abort()
-            else:
-                route.continue_()
-        except Exception:
-            pass
-
-    try:
-        context.route("**/*", _lean_handler)
-    except Exception:
-        pass
-
-
-def _close_reusable_ig():
-    global _ig_reusable_ctx, _ig_reusable_page, _ig_tasks_on_ctx
-    try:
-        if _ig_reusable_page and not _ig_reusable_page.is_closed():
-            _ig_reusable_page.close()
-    except Exception:
-        pass
-    try:
-        if _ig_reusable_ctx:
-            _ig_reusable_ctx.close()
-    except Exception:
-        pass
-    _ig_reusable_ctx = None
-    _ig_reusable_page = None
-    _ig_tasks_on_ctx = 0
-    _release_memory()
-
-
-def _get_lean_ig_page(browser, ig_cookies, force_fresh=False):
-    global _ig_reusable_ctx, _ig_reusable_page, _ig_tasks_on_ctx
-    if force_fresh or _ig_tasks_on_ctx >= 8:
-        _close_reusable_ig()
-
-    if _ig_reusable_ctx is None or _ig_reusable_page is None or _ig_reusable_page.is_closed():
-        _close_reusable_ig()
-        ctx = browser.new_context(
-            viewport={"width": 800, "height": 600},
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        apply_optional_routing(ctx)
-        _apply_lean_ig_routing(ctx)
-        ctx.add_cookies(ig_cookies)
-        page = ctx.new_page()
-        page.set_default_timeout(20000)
-        _ig_reusable_ctx = ctx
-        _ig_reusable_page = page
-        _ig_tasks_on_ctx = 0
-
-    _ig_tasks_on_ctx += 1
-    return _ig_reusable_page
-
 # ============================================================
 # Routing
 # ============================================================
@@ -445,29 +339,6 @@ def _click_follow_header_js(ig_page):
         return False
 
 
-def _wait_ig_full_load(ig_page, selector, timeout_ms=25000):
-    deadline = time.time() + (timeout_ms / 1000.0)
-    try:
-        ig_page.wait_for_load_state("load", timeout=min(timeout_ms, 15000))
-    except Exception:
-        pass
-    try:
-        ig_page.wait_for_load_state("networkidle", timeout=5000)
-    except Exception:
-        pass
-    while time.time() < deadline:
-        try:
-            ready = ig_page.evaluate("() => document.readyState === 'complete'")
-            if ready:
-                loc = ig_page.locator(selector).first
-                if loc.count() > 0 and loc.is_visible(timeout=500):
-                    return True
-        except Exception:
-            pass
-        ig_page.wait_for_timeout(300)
-    return False
-
-
 # ═══════════════════════════════════════════════════════════════
 # ✅ FOLLOW — إصلاح جراحي كامل
 # ═══════════════════════════════════════════════════════════════
@@ -528,7 +399,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
             return False, "follow_button_not_found"
 
         # ✅ PRIMARY: Playwright click (trusted events)
-        _wait_ig_full_load(ig_page, "main header, header", timeout_ms=15000)
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -611,7 +481,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
         # Retry once
         log(f"🔄 [#{task_id}] محاولة ثانية بعد revert")
         try:
-            _wait_ig_full_load(ig_page, "main header, header", timeout_ms=10000)
             btn2 = ig_page.locator(
                 "main header button, header button, "
                 "main header div[role='button'], header div[role='button']"
@@ -768,7 +637,6 @@ def perform_ig_like(ig_page, target, task_id=""):
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
-        _wait_ig_full_load(ig_page, "article, main section, [role='main']", timeout_ms=15000)
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
         click_method = "none"
@@ -851,7 +719,6 @@ def perform_ig_like(ig_page, target, task_id=""):
         # Retry
         log(f"🔄 [#{task_id}] محاولة ثانية")
         try:
-            _wait_ig_full_load(ig_page, "article, main section, [role='main']", timeout_ms=10000)
             loc2 = ig_page.locator(
                 "article svg[aria-label='Like'], main svg[aria-label='Like']"
             ).first
@@ -1390,33 +1257,32 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⏭️ action غير مدعوم: {action}")
         return None
 
-    # STEP 5: execute using reusable lean IG page (blocks heavy images/media/fonts)
+    # STEP 5: execute
+    ig_ctx = None
+    ig_page = None
     ok = False
     reason = "unknown"
+
     try:
-        ig_page = _get_lean_ig_page(browser, ig_cookies, force_fresh=False)
+        ig_ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(ig_ctx)
+        ig_ctx.add_cookies(ig_cookies)
+        ig_page = ig_ctx.new_page()
+
         if action == "follow":
             ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
         elif action == "like":
             ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
-    except Exception as exc:
-        log(f"⚠️ [#{task_id}] إعادة تهيئة صفحة IG الخفيفة: {type(exc).__name__}")
-        _close_reusable_ig()
-        try:
-            ig_page = _get_lean_ig_page(browser, ig_cookies, force_fresh=True)
-            if action == "follow":
-                ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
-            elif action == "like":
-                ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
-        except Exception as exc2:
-            reason = f"lean_ig_err:{type(exc2).__name__}"
     finally:
-        try:
-            if _ig_reusable_page and not _ig_reusable_page.is_closed():
-                _ig_reusable_page.goto("about:blank", timeout=5000)
-        except Exception:
-            pass
-        _release_memory()
+        _close_temp_ig(ig_ctx, ig_page)
 
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
@@ -1489,21 +1355,15 @@ def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
         headless=HEADLESS,
         args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--disable-component-extensions-with-background-pages",
-            "--disable-default-apps",
-            "--mute-audio",
-            "--no-first-run",
+            "--no-sandbox", "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage", "--disable-gpu",
+            "--disable-extensions", "--mute-audio", "--no-first-run",
             "--disable-blink-features=AutomationControlled",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
             "--disable-renderer-backgrounding",
             "--disable-ipc-flooding-protection",
-            "--js-flags=--max-old-space-size=320",
+            "--js-flags=--max-old-space-size=384",
         ],
     )
 
@@ -1535,7 +1395,7 @@ def worker_loop():
                 browser = launch_browser(p)
 
                 ctx = browser.new_context(
-                    viewport={"width": 960, "height": 640},
+                    viewport={"width": 1280, "height": 800},
                     locale="ar",
                     user_agent=(
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1547,21 +1407,28 @@ def worker_loop():
                 pr_page = ctx.new_page()
 
                 set_stat("status", "verifying_sessions")
+                ig_ctx_check = None
+                ig_page_check = None
                 try:
-                    ig_page_check = _get_lean_ig_page(browser, ig_cookies, force_fresh=True)
+                    ig_ctx_check = browser.new_context(
+                        viewport={"width": 1024, "height": 720},
+                        locale="en-US",
+                        user_agent=(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/131.0.0.0 Safari/537.36"
+                        ),
+                    )
+                    ig_ctx_check.add_cookies(ig_cookies)
+                    ig_page_check = ig_ctx_check.new_page()
                     if not verify_ig_session(ig_page_check):
                         set_stat("status", "ig_session_invalid")
-                        _close_reusable_ig()
+                        _close_temp_ig(ig_ctx_check, ig_page_check)
                         browser.close()
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
-                    try:
-                        ig_page_check.goto("about:blank", timeout=5000)
-                    except Exception:
-                        pass
-                except Exception as exc:
-                    log(f"⚠️ خطأ فحص جلسة إنستغرام: {type(exc).__name__}")
-                    _close_reusable_ig()
+                finally:
+                    _close_temp_ig(ig_ctx_check, ig_page_check)
 
                 cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
                 if not cab:
@@ -1583,7 +1450,6 @@ def worker_loop():
 
                     if force_reload:
                         log("🔄 reload")
-                        _release_memory()
                         fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=15)
                         if fresh:
                             cab = fresh
@@ -1769,7 +1635,6 @@ def worker_loop():
         except PlaywrightTimeoutError as exc:
             log(f"⏳ مهلة: {exc}")
             try:
-                _close_reusable_ig()
                 if browser:
                     browser.close()
             except Exception:
@@ -1778,7 +1643,6 @@ def worker_loop():
         except Exception as exc:
             log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:200]}")
             try:
-                _close_reusable_ig()
                 if browser:
                     browser.close()
             except Exception:
