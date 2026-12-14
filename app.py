@@ -339,6 +339,29 @@ def _click_follow_header_js(ig_page):
         return False
 
 
+def _wait_ig_full_load(ig_page, selector, timeout_ms=25000):
+    deadline = time.time() + (timeout_ms / 1000.0)
+    try:
+        ig_page.wait_for_load_state("load", timeout=min(timeout_ms, 15000))
+    except Exception:
+        pass
+    try:
+        ig_page.wait_for_load_state("networkidle", timeout=5000)
+    except Exception:
+        pass
+    while time.time() < deadline:
+        try:
+            ready = ig_page.evaluate("() => document.readyState === 'complete'")
+            if ready:
+                loc = ig_page.locator(selector).first
+                if loc.count() > 0 and loc.is_visible(timeout=500):
+                    return True
+        except Exception:
+            pass
+        ig_page.wait_for_timeout(300)
+    return False
+
+
 # ═══════════════════════════════════════════════════════════════
 # ✅ FOLLOW — إصلاح جراحي كامل
 # ═══════════════════════════════════════════════════════════════
@@ -399,6 +422,7 @@ def perform_ig_follow(ig_page, target, task_id=""):
             return False, "follow_button_not_found"
 
         # ✅ PRIMARY: Playwright click (trusted events)
+        _wait_ig_full_load(ig_page, "main header, header", timeout_ms=15000)
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -481,6 +505,7 @@ def perform_ig_follow(ig_page, target, task_id=""):
         # Retry once
         log(f"🔄 [#{task_id}] محاولة ثانية بعد revert")
         try:
+            _wait_ig_full_load(ig_page, "main header, header", timeout_ms=10000)
             btn2 = ig_page.locator(
                 "main header button, header button, "
                 "main header div[role='button'], header div[role='button']"
@@ -637,6 +662,7 @@ def perform_ig_like(ig_page, target, task_id=""):
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
+        _wait_ig_full_load(ig_page, "article, main section, [role='main']", timeout_ms=15000)
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
         click_method = "none"
@@ -719,6 +745,7 @@ def perform_ig_like(ig_page, target, task_id=""):
         # Retry
         log(f"🔄 [#{task_id}] محاولة ثانية")
         try:
+            _wait_ig_full_load(ig_page, "article, main section, [role='main']", timeout_ms=10000)
             loc2 = ig_page.locator(
                 "article svg[aria-label='Like'], main svg[aria-label='Like']"
             ).first
