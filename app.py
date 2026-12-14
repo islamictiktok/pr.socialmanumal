@@ -449,10 +449,43 @@ def _click_follow_header_js(ig_page):
         return False
 
 
-def _verify_follow_fresh_navigation(ig_page, url, username, task_id):
-    """Performs a clean navigation to profile URL to confirm server-side follow persistence 100%."""
+def _record_ig_mutation_responses(ig_page, sink):
+    """Attaches lightweight response listener to capture real Instagram API responses for follow/like."""
+    def _on_response(resp):
+        try:
+            u = (resp.url or "").lower()
+            if resp.request.method != "POST":
+                return
+            if any(k in u for k in ("friendships/create", "/web/friendships/", "/api/v1/friendships/create", "/likes/", "/web/likes/")):
+                sink.append({
+                    "url": u[:120],
+                    "status": resp.status,
+                })
+        except Exception:
+            pass
+
     try:
-        last_state = "unknown"
+        ig_page.on("response", _on_response)
+        return _on_response
+    except Exception:
+        return None
+
+
+def _detach_ig_response_listener(ig_page, handler):
+    if not handler:
+        return
+    try:
+        ig_page.remove_listener("response", handler)
+    except Exception:
+        pass
+
+
+def _verify_follow_strict(ig_page, url, username, task_id):
+    """
+    Strictly verifies follow persistence across a fresh page load AND checks
+    both UI state and non-following button absence so false positives don't slip through.
+    """
+    try:
         for nav_try in range(2):
             ig_page.goto("about:blank", timeout=6000)
             ig_page.goto(url, wait_until="domcontentloaded", timeout=25000)
@@ -466,17 +499,19 @@ def _verify_follow_fresh_navigation(ig_page, url, username, task_id):
             if actual_u and actual_u != username:
                 return False, "url_mismatch_on_verify"
 
-            for _ in range(6):
+            health = _ig_page_health_check(ig_page, task_id)
+            if health:
+                return False, health
+
+            for _ in range(7):
                 state = _check_follow_state_js(ig_page)
                 if state == "following":
-                    return True, "following"
-                if state in ("follow", "unknown"):
-                    last_state = state
+                    return True, "following_persisted"
                 ig_page.wait_for_timeout(600)
 
-        return False, last_state
+        return False, "not_following_after_reload"
     except Exception as exc:
-        log(f"⚠️ [#{task_id}] فحص التأكيد المستقل فشل: {type(exc).__name__}")
+        log(f"⚠️ [#{task_id}] فحص التأكيد الصارم للمتابعة فشل: {type(exc).__name__}")
         return False, "verify_nav_error"
 
 
@@ -486,6 +521,8 @@ def perform_ig_follow(ig_page, target, task_id=""):
         return False, "invalid_target"
 
     url = f"https://www.instagram.com/{username}/"
+    api_events = []
+    listener = _record_ig_mutation_responses(ig_page, api_events)
 
     try:
         ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -524,10 +561,16 @@ def perform_ig_follow(ig_page, target, task_id=""):
         log(f"📊 [#{task_id}] حالة: {initial} (@{username})")
 
         if initial == 'following':
-            return True, "already_following_confirmed"
+            # Double-check via fresh navigation so stale UI is never trusted blindly
+            confirmed, v_state = _verify_follow_strict(ig_page, url, username, task_id)
+            if confirmed:
+                return True, "already_following_verified"
+            return False, f"stale_following_{v_state}"
+
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
+        api_events.clear()
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -574,31 +617,34 @@ def perform_ig_follow(ig_page, target, task_id=""):
                     if _check_follow_state_js(ig_page) == 'following':
                         ui_confirmed = True
 
-        if not ui_confirmed:
-            if VERIFY_PERSISTENCE:
-                log(f"🔄 [#{task_id}] تعذر قراءة الحالة مباشرة بعد النقر — فحص مباشر عبر فتح الحساب...")
-                ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-                confirmed, final_state = _verify_follow_fresh_navigation(ig_page, url, username, task_id)
-                if confirmed:
-                    return True, "followed_confirmed_via_fresh_open"
-            return False, "follow_not_confirmed_ui"
-
-        if not VERIFY_PERSISTENCE:
-            return True, "followed_ui_only"
-
-        log(f"🔍 [#{task_id}] تأكيد المتابعة 100% عبر إعادة تحميل مستقلة...")
         ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-        confirmed, final_state = _verify_follow_fresh_navigation(ig_page, url, username, task_id)
-        if confirmed:
-            return True, "followed_confirmed_100pct"
 
-        log(f"❌ [#{task_id}] المتابعة غير مؤكدة بعد الفحص ({final_state})")
-        inc_stat("tasks_reverted")
-        return False, f"follow_not_persisted_{final_state}"
+        ok_2xx = [e for e in api_events if 200 <= int(e.get("status", 0)) < 300]
+        bad_status = [e for e in api_events if int(e.get("status", 0)) >= 400]
+        if bad_status and not ok_2xx:
+            log(f"🚫 [#{task_id}] رفض طلب المتابعة من إنستغرام: {bad_status[-1]}")
+            return False, f"ig_http_{bad_status[-1].get('status')}"
+
+        log(f"🔍 [#{task_id}] تحقق صارم 100% من ثبات المتابعة عبر فتح مستقل للحساب...")
+        confirmed, final_state = _verify_follow_strict(ig_page, url, username, task_id)
+        if confirmed:
+            if ok_2xx:
+                return True, "followed_100pct_api_and_reload"
+            return True, "followed_100pct_reload_confirmed"
+
+        if ui_confirmed:
+            inc_stat("tasks_reverted")
+            log(f"❌ [#{task_id}] المتابعة لم تثبت بعد إعادة التحميل ({final_state}) — يُعدّ فاشلاً")
+            return False, f"follow_reverted_{final_state}"
+
+        log(f"❌ [#{task_id}] لم يتم تأكيد المتابعة 100% ({final_state})")
+        return False, f"follow_not_confirmed_{final_state}"
 
     except Exception as exc:
         _ig_diagnose(ig_page, task_id, f"follow_err:{type(exc).__name__}")
         return False, f"ig_follow_error:{type(exc).__name__}"
+    finally:
+        _detach_ig_response_listener(ig_page, listener)
 
 
 def _get_main_post_like_state(ig_page):
@@ -690,19 +736,32 @@ def _click_main_post_like(ig_page):
         return False
 
 
-def _verify_like_fresh_navigation(ig_page, url, task_id):
-    """Performs a clean navigation to post URL to confirm server-side like persistence 100%."""
+def _verify_like_strict(ig_page, url, task_id):
+    """Performs a clean navigation to post URL and polls like state to confirm persistence 100%."""
     try:
-        ig_page.goto("about:blank", timeout=5000)
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        try:
-            ig_page.wait_for_selector("article, main section, [role='main']", timeout=8000)
-        except Exception:
-            pass
-        ig_page.wait_for_timeout(1200)
-        dismiss_ig_popups(ig_page)
-        state = _get_main_post_like_state(ig_page)
-        return (state == 'liked'), state
+        for nav_try in range(2):
+            ig_page.goto("about:blank", timeout=6000)
+            ig_page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            try:
+                ig_page.wait_for_selector("article, main section, [role='main']", timeout=10000)
+            except Exception:
+                pass
+            dismiss_ig_popups(ig_page)
+
+            health = _ig_page_health_check(ig_page, task_id)
+            if health:
+                return False, health
+
+            last_state = "unknown"
+            for _ in range(6):
+                state = _get_main_post_like_state(ig_page)
+                if state == "liked":
+                    return True, "liked_persisted"
+                if state in ("unliked", "unknown", "no_container"):
+                    last_state = state
+                ig_page.wait_for_timeout(550)
+
+        return False, f"not_liked_after_reload_{last_state}"
     except Exception as exc:
         log(f"⚠️ [#{task_id}] فحص تأكيد الإعجاب فشل: {type(exc).__name__}")
         return False, "verify_nav_error"
@@ -714,6 +773,9 @@ def perform_ig_like(ig_page, target, task_id=""):
         return False, "invalid_post_url"
     if not url.endswith("/"):
         url = url + "/"
+
+    api_events = []
+    listener = _record_ig_mutation_responses(ig_page, api_events)
 
     try:
         ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -740,10 +802,15 @@ def perform_ig_like(ig_page, target, task_id=""):
         log(f"📊 [#{task_id}] حالة الإعجاب: {state}")
 
         if state == 'liked':
-            return True, "already_liked_confirmed"
+            confirmed, v_state = _verify_like_strict(ig_page, url, task_id)
+            if confirmed:
+                return True, "already_liked_verified"
+            return False, f"stale_liked_{v_state}"
+
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
+        api_events.clear()
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
         click_method = "none"
@@ -789,25 +856,34 @@ def perform_ig_like(ig_page, target, task_id=""):
                 if _get_main_post_like_state(ig_page) == 'liked':
                     ui_confirmed = True
 
-        if not ui_confirmed:
-            return False, "like_not_confirmed"
-
-        if not VERIFY_PERSISTENCE:
-            return True, "liked_ui_only"
-
-        log(f"🔍 [#{task_id}] تأكيد الإعجاب 100% عبر إعادة تحميل مستقلة...")
         ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-        confirmed, final = _verify_like_fresh_navigation(ig_page, url, task_id)
-        if confirmed:
-            return True, "liked_confirmed_100pct"
 
-        log(f"❌ [#{task_id}] الإعجاب غير مؤكد بعد الفحص ({final})")
-        inc_stat("tasks_reverted")
-        return False, f"like_not_persisted_{final}"
+        ok_2xx = [e for e in api_events if 200 <= int(e.get("status", 0)) < 300]
+        bad_status = [e for e in api_events if int(e.get("status", 0)) >= 400]
+        if bad_status and not ok_2xx:
+            log(f"🚫 [#{task_id}] رفض طلب الإعجاب من إنستغرام: {bad_status[-1]}")
+            return False, f"ig_http_{bad_status[-1].get('status')}"
+
+        log(f"🔍 [#{task_id}] تحقق صارم 100% من ثبات الإعجاب عبر فتح مستقل للبوست...")
+        confirmed, final = _verify_like_strict(ig_page, url, task_id)
+        if confirmed:
+            if ok_2xx:
+                return True, "liked_100pct_api_and_reload"
+            return True, "liked_100pct_reload_confirmed"
+
+        if ui_confirmed:
+            inc_stat("tasks_reverted")
+            log(f"❌ [#{task_id}] الإعجاب لم يثبت بعد إعادة التحميل ({final}) — يُعدّ فاشلاً")
+            return False, f"like_reverted_{final}"
+
+        log(f"❌ [#{task_id}] لم يتم تأكيد الإعجاب 100% ({final})")
+        return False, f"like_not_confirmed_{final}"
 
     except Exception as exc:
         _ig_diagnose(ig_page, task_id, f"like_err:{type(exc).__name__}")
         return False, f"ig_like_error:{type(exc).__name__}"
+    finally:
+        _detach_ig_response_listener(ig_page, listener)
 
 
 # ============================================================
