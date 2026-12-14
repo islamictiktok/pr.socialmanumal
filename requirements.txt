@@ -1,3 +1,2 @@
 Flask
 playwright==v1.66.0
-curl_cffi
