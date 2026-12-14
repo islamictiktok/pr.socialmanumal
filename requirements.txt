@@ -1,4 +1,2 @@
-flask
-curl_cffi
-playwright
-lightpanda
+Flask
+playwright==1.52.0
