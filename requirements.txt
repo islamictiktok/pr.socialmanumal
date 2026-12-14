@@ -1,2 +1,2 @@
 Flask
-playwright==1.52.0
+playwright==v1.66.0
