@@ -342,37 +342,62 @@ def _check_follow_state_js(ig_page):
     try:
         return ig_page.evaluate(r"""
             () => {
-                const scopes = [
+                const headerScopes = [
                     document.querySelector('main header'),
                     document.querySelector('main > div > div > div > header'),
                     document.querySelector('header'),
                 ].filter(Boolean);
+                const mainScope = document.querySelector('main') || document.body;
+                const scopes = [...headerScopes, mainScope];
+
+                const followingTokens = [
+                    'following', 'requested', 'unfollow',
+                    'تتابع', 'تم الطلب', 'متابَع', 'متابع', 'إلغاء المتابعة', 'إلغاء متابعة'
+                ];
+                const followTokens = [
+                    'follow back', 'follow',
+                    'رد المتابعة', 'متابعة'
+                ];
+
+                function isFollowingText(c) {
+                    return followingTokens.some(tok => c.includes(tok));
+                }
+
                 for (const scope of scopes) {
-                    const btns = scope.querySelectorAll("button, div[role='button']");
+                    const isMainFallback = (scope === mainScope);
+                    const btns = scope.querySelectorAll("button, div[role='button'], [role='button']");
                     for (const btn of btns) {
                         const r = btn.getBoundingClientRect();
                         if (r.width === 0 || r.height === 0) continue;
-                        const txt = (btn.innerText || '').trim().toLowerCase();
+                        if (isMainFallback && r.top > 650) continue;
+                        const txt = ((btn.innerText || btn.textContent || '')).replace(/\s+/g, ' ').trim().toLowerCase();
                         const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                        const c = txt + ' ' + aria;
-                        if (c.includes('following') || c.includes('requested')
-                            || c.includes('تتابع') || c.includes('تم الطلب')
-                            || c.includes('متابَع')) {
+                        const c = (txt + ' ' + aria).trim();
+                        if (!c || c.length > 80) continue;
+                        if (isFollowingText(c)) {
                             return 'following';
                         }
                     }
+                }
+
+                for (const scope of scopes) {
+                    const isMainFallback = (scope === mainScope);
+                    const btns = scope.querySelectorAll("button, div[role='button'], [role='button']");
                     for (const btn of btns) {
                         const r = btn.getBoundingClientRect();
                         if (r.width === 0 || r.height === 0) continue;
-                        const txt = (btn.innerText || '').trim().toLowerCase();
+                        if (isMainFallback && r.top > 650) continue;
+                        const txt = ((btn.innerText || btn.textContent || '')).replace(/\s+/g, ' ').trim().toLowerCase();
                         const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                        const c = txt + ' ' + aria;
-                        if ((c.includes('follow') && !c.includes('following'))
-                            || (c.includes('متابعة') && !c.includes('إلغاء') && !c.includes('تتابع'))) {
+                        const c = (txt + ' ' + aria).trim();
+                        if (!c || c.length > 80) continue;
+                        if (isFollowingText(c)) continue;
+                        if (followTokens.some(tok => c === tok || c.startsWith(tok + ' ') || c.includes('follow'))) {
                             return 'follow';
                         }
                     }
                 }
+
                 return 'unknown';
             }
         """)
@@ -427,19 +452,29 @@ def _click_follow_header_js(ig_page):
 def _verify_follow_fresh_navigation(ig_page, url, username, task_id):
     """Performs a clean navigation to profile URL to confirm server-side follow persistence 100%."""
     try:
-        ig_page.goto("about:blank", timeout=5000)
-        ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        try:
-            ig_page.wait_for_selector("main, header", timeout=8000)
-        except Exception:
-            pass
-        ig_page.wait_for_timeout(1200)
-        dismiss_ig_popups(ig_page)
-        actual_u = _extract_username_from_url(ig_page.url)
-        if actual_u and actual_u != username:
-            return False, "url_mismatch_on_verify"
-        state = _check_follow_state_js(ig_page)
-        return (state == 'following'), state
+        last_state = "unknown"
+        for nav_try in range(2):
+            ig_page.goto("about:blank", timeout=6000)
+            ig_page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            try:
+                ig_page.wait_for_selector("main, header", timeout=10000)
+            except Exception:
+                pass
+            dismiss_ig_popups(ig_page)
+
+            actual_u = _extract_username_from_url(ig_page.url)
+            if actual_u and actual_u != username:
+                return False, "url_mismatch_on_verify"
+
+            for _ in range(6):
+                state = _check_follow_state_js(ig_page)
+                if state == "following":
+                    return True, "following"
+                if state in ("follow", "unknown"):
+                    last_state = state
+                ig_page.wait_for_timeout(600)
+
+        return False, last_state
     except Exception as exc:
         log(f"⚠️ [#{task_id}] فحص التأكيد المستقل فشل: {type(exc).__name__}")
         return False, "verify_nav_error"
@@ -525,18 +560,27 @@ def perform_ig_follow(ig_page, target, task_id=""):
         deadline = time.time() + FOLLOW_TIMEOUT
         ui_confirmed = False
         while time.time() < deadline:
+            dismiss_ig_popups(ig_page)
             if _check_follow_state_js(ig_page) == 'following':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(450)
+            ig_page.wait_for_timeout(500)
 
         if not ui_confirmed:
-            if _click_follow_header_js(ig_page):
-                ig_page.wait_for_timeout(2000)
-                if _check_follow_state_js(ig_page) == 'following':
-                    ui_confirmed = True
+            cur_after_click = _check_follow_state_js(ig_page)
+            if cur_after_click == 'follow':
+                if _click_follow_header_js(ig_page):
+                    ig_page.wait_for_timeout(2200)
+                    if _check_follow_state_js(ig_page) == 'following':
+                        ui_confirmed = True
 
         if not ui_confirmed:
+            if VERIFY_PERSISTENCE:
+                log(f"🔄 [#{task_id}] تعذر قراءة الحالة مباشرة بعد النقر — فحص مباشر عبر فتح الحساب...")
+                ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
+                confirmed, final_state = _verify_follow_fresh_navigation(ig_page, url, username, task_id)
+                if confirmed:
+                    return True, "followed_confirmed_via_fresh_open"
             return False, "follow_not_confirmed_ui"
 
         if not VERIFY_PERSISTENCE:
