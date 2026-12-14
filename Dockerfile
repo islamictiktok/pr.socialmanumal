@@ -1,19 +1,26 @@
-FROM mcr.microsoft.com/playwright/python:v1.66.0-noble
+FROM python:3.11-slim
 
-# تعيين مجلد العمل
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 WORKDIR /app
 
-# نسخ وتثبيت متطلبات بايثون
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install system dependencies required by Chromium / Playwright
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
 
-# نسخ كود التطبيق
+COPY requirements.txt .
+
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt \
+    && python -m playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY . .
 
-# متغيرات البيئة
-ENV PORT=10000
-ENV PYTHONUNBUFFERED=1
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+EXPOSE 8080
 
-# أمر التشغيل
 CMD ["python", "app.py"]
