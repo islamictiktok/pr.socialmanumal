@@ -1061,6 +1061,22 @@ def _close_temp_ig(ig_ctx, ig_page):
         pass
 
 
+def _create_ig_session(browser, ig_cookies):
+    ig_ctx = browser.new_context(
+        viewport={"width": 1280, "height": 800},
+        locale="en-US",
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+    )
+    apply_optional_routing(ig_ctx)
+    ig_ctx.add_cookies(ig_cookies)
+    ig_page = ig_ctx.new_page()
+    return ig_ctx, ig_page
+
+
 def _click_if_visible(page, selectors, timeout_ms=4000):
     for sel in selectors:
         try:
@@ -1126,7 +1142,7 @@ def _is_task_in_panel(pr_page, target):
 # ═══════════════════════════════════════════════════════════════
 # ✅ CORE — منطق صحيح: follow يستخدم target مباشرة
 # ═══════════════════════════════════════════════════════════════
-def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
+def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0, ig_session=None):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
@@ -1258,31 +1274,26 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         return None
 
     # STEP 5: execute
-    ig_ctx = None
-    ig_page = None
+    owns_session = ig_session is None
+    if owns_session:
+        ig_ctx, ig_page = _create_ig_session(browser, ig_cookies)
+    else:
+        ig_ctx, ig_page = ig_session
+        if ig_page is None or ig_page.is_closed():
+            ig_page = ig_ctx.new_page()
+            ig_session[1] = ig_page
+
     ok = False
     reason = "unknown"
 
     try:
-        ig_ctx = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        apply_optional_routing(ig_ctx)
-        ig_ctx.add_cookies(ig_cookies)
-        ig_page = ig_ctx.new_page()
-
         if action == "follow":
             ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
         elif action == "like":
             ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
     finally:
-        _close_temp_ig(ig_ctx, ig_page)
+        if owns_session:
+            _close_temp_ig(ig_ctx, ig_page)
 
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
@@ -1390,6 +1401,7 @@ def worker_loop():
 
     while True:
         browser = None
+        ig_session = [None, None]
         try:
             with sync_playwright() as p:
                 browser = launch_browser(p)
@@ -1407,32 +1419,19 @@ def worker_loop():
                 pr_page = ctx.new_page()
 
                 set_stat("status", "verifying_sessions")
-                ig_ctx_check = None
-                ig_page_check = None
-                try:
-                    ig_ctx_check = browser.new_context(
-                        viewport={"width": 1024, "height": 720},
-                        locale="en-US",
-                        user_agent=(
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) "
-                            "Chrome/131.0.0.0 Safari/537.36"
-                        ),
-                    )
-                    ig_ctx_check.add_cookies(ig_cookies)
-                    ig_page_check = ig_ctx_check.new_page()
-                    if not verify_ig_session(ig_page_check):
-                        set_stat("status", "ig_session_invalid")
-                        _close_temp_ig(ig_ctx_check, ig_page_check)
-                        browser.close()
-                        time.sleep(LOOP_IDLE_SECONDS)
-                        continue
-                finally:
+                ig_ctx_check, ig_page_check = _create_ig_session(browser, ig_cookies)
+                if not verify_ig_session(ig_page_check):
+                    set_stat("status", "ig_session_invalid")
                     _close_temp_ig(ig_ctx_check, ig_page_check)
+                    browser.close()
+                    time.sleep(LOOP_IDLE_SECONDS)
+                    continue
+                ig_session = [ig_ctx_check, ig_page_check]
 
                 cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
                 if not cab:
                     set_stat("status", "pr_session_invalid")
+                    _close_temp_ig(ig_session[0], ig_session[1])
                     browser.close()
                     time.sleep(LOOP_IDLE_SECONDS)
                     continue
@@ -1596,6 +1595,7 @@ def worker_loop():
                         result = click_task_action_and_verify(
                             pr_page, browser, ig_cookies, next_row,
                             site_wait_sec=site_wait,
+                            ig_session=ig_session,
                         )
 
                         if _task_is_stuck_initial(pr_page):
@@ -1634,6 +1634,7 @@ def worker_loop():
 
         except PlaywrightTimeoutError as exc:
             log(f"⏳ مهلة: {exc}")
+            _close_temp_ig(ig_session[0], ig_session[1])
             try:
                 if browser:
                     browser.close()
@@ -1642,6 +1643,7 @@ def worker_loop():
             time.sleep(5)
         except Exception as exc:
             log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:200]}")
+            _close_temp_ig(ig_session[0], ig_session[1])
             try:
                 if browser:
                     browser.close()
