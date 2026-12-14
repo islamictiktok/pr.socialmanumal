@@ -1,2 +1,4 @@
 flask
 curl_cffi
+playwright
+lightpanda
