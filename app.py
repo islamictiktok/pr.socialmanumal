@@ -323,8 +323,8 @@ def perform_ig_follow_lp(browser, ig_cookies, target, task_id=""):
     try:
         ctx, page = _new_ig_page(browser, ig_cookies)
         url = f"https://www.instagram.com/{username}/"
-        page.goto(url, wait_until="domcontentloaded", timeout=25000)
-        page.wait_for_timeout(1800)
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(4500)
 
         blocked = _check_ig_blocked(page)
         if blocked:
@@ -334,17 +334,26 @@ def perform_ig_follow_lp(browser, ig_cookies, target, task_id=""):
 
         state = page.evaluate(r"""
             () => {
-                const btns = Array.from(document.querySelectorAll('button, div[role="button"], a[role="button"]'));
+                const btns = Array.from(document.querySelectorAll('button, div[role="button"], a[role="button"], span'));
                 for (const b of btns) {
                     const t = ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase();
-                    if (t.includes('following') || t.includes('requested') || t.includes('تتابع') || t.includes('متابَع')) {
+                    if (!t || t.length > 40) continue;
+                    if (t === 'following' || t === 'requested' || t.startsWith('following') || t.includes('تتابع') || t.includes('تم الطلب') || t.includes('متابَع')) {
                         return 'already_following';
                     }
                 }
                 for (const b of btns) {
-                    const raw = ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase();
-                    if ((raw.includes('follow') && !raw.includes('following')) || (raw.includes('متابعة') && !raw.includes('إلغاء') && !raw.includes('تتابع'))) {
-                        b.click();
+                    const raw = ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+                    const low = raw.toLowerCase();
+                    if (!low || low.length > 40) continue;
+                    if (
+                        low === 'follow' || low === 'follow back' ||
+                        low.startsWith('follow ') || low.startsWith('follow back') ||
+                        low === 'متابعة' || low === 'رد المتابعة' ||
+                        (low.includes('متابعة') && !low.includes('إلغاء') && !low.includes('تتابع'))
+                    ) {
+                        const clickable = b.closest('button, div[role="button"], a[role="button"]') || b;
+                        clickable.click();
                         return 'clicked';
                     }
                 }
@@ -355,6 +364,22 @@ def perform_ig_follow_lp(browser, ig_cookies, target, task_id=""):
         if state == "already_following":
             return True, "already_following"
         if state != "clicked":
+            try:
+                diag = page.evaluate(r"""
+                    () => {
+                        const title = document.title || '';
+                        const curUrl = location.href || '';
+                        const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
+                            .map(el => ((el.innerText || el.textContent || el.getAttribute('aria-label') || '')).trim().replace(/\s+/g, ' '))
+                            .filter(Boolean)
+                            .slice(0, 12);
+                        const txt = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+                        return { title, curUrl, btnCount: btns.length, sampleBtns: btns, textSnippet: txt };
+                    }
+                """)
+                log(f"🔬 [LP #{task_id}] follow_not_found | {diag}")
+            except Exception:
+                pass
             return False, f"follow_{state}"
 
         deadline = time.time() + FOLLOW_TIMEOUT
@@ -367,10 +392,11 @@ def perform_ig_follow_lp(browser, ig_cookies, target, task_id=""):
 
             confirmed = page.evaluate(r"""
                 () => {
-                    const btns = Array.from(document.querySelectorAll('button, div[role="button"], a[role="button"]'));
+                    const btns = Array.from(document.querySelectorAll('button, div[role="button"], a[role="button"], span'));
                     for (const b of btns) {
                         const t = ((b.innerText || b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase();
-                        if (t.includes('following') || t.includes('requested') || t.includes('تتابع') || t.includes('متابَع')) {
+                        if (!t || t.length > 40) continue;
+                        if (t === 'following' || t === 'requested' || t.startsWith('following') || t.includes('تتابع') || t.includes('تم الطلب') || t.includes('متابَع')) {
                             return true;
                         }
                     }
