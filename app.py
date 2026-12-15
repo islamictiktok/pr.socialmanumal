@@ -623,122 +623,6 @@ def _ig_api_media_info_like(ig_page, media_id):
         return {"ok": False, "error": str(e)}
 
 
-def _fresh_verify_follow(browser, ig_cookies, username, task_id):
-    """فتح سياق خفيف للتحقق النهائي (بدون صور/وسائط)"""
-    if not _browser_alive(browser):
-        log(f"⚠️ [#{task_id}] fresh context skipped: browser dead")
-        return "unknown"
-    ctx = None
-    page = None
-    try:
-        ctx = browser.new_context(
-            viewport={"width": 1024, "height": 720},
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        # ✅ block images/media/fonts دائماً في fresh context (توفير 150MB+)
-        def _fresh_route(route):
-            try:
-                if route.request.resource_type in ("media", "image", "font"):
-                    route.abort()
-                else:
-                    route.continue_()
-            except Exception:
-                pass
-        try:
-            ctx.route("**/*", _fresh_route)
-        except Exception:
-            pass
-        # ✅ hard timeouts
-        try:
-            ctx.set_default_timeout(15000)
-        except Exception:
-            pass
-        try:
-            ctx.set_default_navigation_timeout(20000)
-        except Exception:
-            pass
-
-        ctx.add_cookies(ig_cookies)
-        page = ctx.new_page()
-
-        url = f"https://www.instagram.com/{username}/"
-        # ✅ بدون networkidle — domcontentloaded + wait ثابت (لا يتعلق)
-        page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        page.wait_for_timeout(3000)
-        dismiss_ig_popups(page)
-        page.wait_for_timeout(500)
-
-        state = _check_follow_state_js(page)
-        log(f"🔍 [#{task_id}] fresh context: {state}")
-        return state
-    except Exception as e:
-        log(f"⚠️ [#{task_id}] fresh context error: {type(e).__name__}: {str(e)[:80]}")
-        return "unknown"
-    finally:
-        _close_temp_ig(ctx, page)
-
-
-def _fresh_verify_like(browser, ig_cookies, url, task_id):
-    """فتح سياق خفيف للتحقق النهائي (بدون صور/وسائط)"""
-    if not _browser_alive(browser):
-        log(f"⚠️ [#{task_id}] fresh context skipped: browser dead")
-        return "unknown"
-    ctx = None
-    page = None
-    try:
-        ctx = browser.new_context(
-            viewport={"width": 1024, "height": 720},
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        def _fresh_route(route):
-            try:
-                if route.request.resource_type in ("media", "image", "font"):
-                    route.abort()
-                else:
-                    route.continue_()
-            except Exception:
-                pass
-        try:
-            ctx.route("**/*", _fresh_route)
-        except Exception:
-            pass
-        try:
-            ctx.set_default_timeout(15000)
-        except Exception:
-            pass
-        try:
-            ctx.set_default_navigation_timeout(20000)
-        except Exception:
-            pass
-
-        ctx.add_cookies(ig_cookies)
-        page = ctx.new_page()
-
-        page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        page.wait_for_timeout(3000)
-        dismiss_ig_popups(page)
-        page.wait_for_timeout(500)
-
-        state = _get_main_post_like_state(page)
-        log(f"🔍 [#{task_id}] fresh context: {state}")
-        return state
-    except Exception as e:
-        log(f"⚠️ [#{task_id}] fresh context error: {type(e).__name__}: {str(e)[:80]}")
-        return "unknown"
-    finally:
-        _close_temp_ig(ctx, page)
-
-
 # ============================================================
 # Instagram
 # ============================================================
@@ -1061,22 +945,6 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "follow_state_unknown"
 
-        if browser and ig_cookies:
-            log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
-            fresh_state = _fresh_verify_follow(browser, ig_cookies, username, task_id)
-
-            if fresh_state == 'follow':
-                log(f"❌ [#{task_id}] fresh context: REVERTED")
-                inc_stat("tasks_reverted")
-                return False, "follow_reverted_fresh_context"
-
-            if fresh_state == 'following':
-                log(f"✅✅ [#{task_id}] fresh context يؤكد المتابعة")
-                return True, "followed_verified_double"
-
-            log(f"⚠️ [#{task_id}] fresh context غير مؤكد ({fresh_state}) — سنفشل للأمان")
-            return False, "follow_fresh_context_unknown"
-
         return True, "followed_verified_persistent"
 
     except Exception as exc:
@@ -1355,22 +1223,6 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if final_state != 'liked':
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "like_state_unknown"
-
-        if browser and ig_cookies:
-            log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
-            fresh_state = _fresh_verify_like(browser, ig_cookies, url, task_id)
-
-            if fresh_state == 'unliked':
-                log(f"❌ [#{task_id}] fresh context: REVERTED")
-                inc_stat("tasks_reverted")
-                return False, "like_reverted_fresh_context"
-
-            if fresh_state == 'liked':
-                log(f"✅✅ [#{task_id}] fresh context يؤكد الإعجاب")
-                return True, "liked_verified_double"
-
-            log(f"⚠️ [#{task_id}] fresh context غير مؤكد ({fresh_state}) — سنفشل للأمان")
-            return False, "like_fresh_context_unknown"
 
         return True, "liked_verified_persistent"
 
@@ -1895,7 +1747,7 @@ def _extract_like_url(pr_page):
 
 
 def _close_temp_ig(ig_ctx, ig_page):
-    # ✅ NEW: تجاوز الإغلاق إذا البراوزر ميت (يمنع التعليق)
+    # تجاوز الإغلاق إذا البراوزر ميت (يمنع التعليق)
     try:
         if ig_page and not ig_page.is_closed():
             b = None
