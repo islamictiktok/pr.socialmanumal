@@ -2,6 +2,8 @@ import json
 import os
 import random
 import re
+import gc
+import atexit
 import threading
 import time
 
@@ -22,7 +24,6 @@ MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
-# ✅ NEW: التحقق من الاستمرارية (يضيف ~2-3s لكل مهمة لكن يضمن 100% دقة)
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
 PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
 
@@ -36,6 +37,16 @@ VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "10")))
 FOLLOW_TIMEOUT = max(10, int(os.getenv("FOLLOW_TIMEOUT", "25")))
 LIKE_TIMEOUT = max(8, int(os.getenv("LIKE_TIMEOUT", "15")))
 VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
+
+# ============================================================
+# Strict Memory / Recovery Config
+# ============================================================
+MEMORY_MAX_MB = max(200, int(os.getenv("MEMORY_MAX_MB", "430")))
+BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TASKS", "15")))
+BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "300")))
+CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "120")))
+COMPLETED_RETENTION_SEC = max(3600, int(os.getenv("COMPLETED_RETENTION_SEC", "21600")))
+STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 
 # ============================================================
 # Runtime State
@@ -54,12 +65,18 @@ STATS = {
 stats_lock = threading.RLock()
 worker_lock = threading.Lock()
 worker_started = False
+worker_thread = None
 
 recently_attempted = {}
 attempted_reasons = {}
 missing_rows = {}
 task_attempts = {}
 completed_task_ids = set()
+completed_task_times = {}
+
+_state_lock = threading.RLock()
+_FORCE_RELOAD_FLAG = False
+_state_save_failed_logged = False
 
 
 def log(msg):
@@ -82,6 +99,164 @@ def inc_stat(key, amount=1):
 def get_stats():
     with stats_lock:
         return dict(STATS)
+
+
+# ============================================================
+# Memory / State Persistence Helpers
+# ============================================================
+def get_memory_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:
+        return 0.0
+
+
+def _request_force_reload():
+    global _FORCE_RELOAD_FLAG
+    _FORCE_RELOAD_FLAG = True
+
+
+def _consume_force_reload():
+    global _FORCE_RELOAD_FLAG
+    v = _FORCE_RELOAD_FLAG
+    _FORCE_RELOAD_FLAG = False
+    return v
+
+
+def _prune_state_locked(now=None):
+    if now is None:
+        now = time.time()
+
+    for d in (recently_attempted, missing_rows):
+        for k, ts in list(d.items()):
+            if not isinstance(ts, (int, float)) or now - ts > 3600:
+                d.pop(k, None)
+
+    for k in list(task_attempts.keys()):
+        if k not in recently_attempted:
+            task_attempts.pop(k, None)
+
+    for k in list(attempted_reasons.keys()):
+        if k not in recently_attempted:
+            attempted_reasons.pop(k, None)
+
+    for k, ts in list(completed_task_times.items()):
+        if not isinstance(ts, (int, float)) or now - ts > COMPLETED_RETENTION_SEC:
+            completed_task_times.pop(k, None)
+            completed_task_ids.discard(k)
+
+
+def save_state():
+    global _state_save_failed_logged
+    try:
+        with _state_lock:
+            _prune_state_locked()
+            data = {
+                "saved_at": time.time(),
+                "completed": [[k, v] for k, v in completed_task_times.items()],
+                "recently_attempted": [[k, v] for k, v in recently_attempted.items()],
+                "missing_rows": [[k, v] for k, v in missing_rows.items()],
+                "task_attempts": [[k, v] for k, v in task_attempts.items() if k in recently_attempted],
+                "attempted_reasons": [[k, v] for k, v in attempted_reasons.items() if k in recently_attempted],
+            }
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, STATE_FILE)
+    except Exception as exc:
+        if not _state_save_failed_logged:
+            _state_save_failed_logged = True
+            log(f"⚠️ تعذر حفظ الحالة: {type(exc).__name__}")
+
+
+def load_state():
+    global completed_task_ids
+    if not os.path.exists(STATE_FILE):
+        return False
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        log(f"⚠️ تعذر قراءة ملف الحالة: {type(exc).__name__}")
+        return False
+
+    try:
+        with _state_lock:
+            completed_task_times.clear()
+            completed_task_ids.clear()
+            recently_attempted.clear()
+            missing_rows.clear()
+            task_attempts.clear()
+            attempted_reasons.clear()
+            now = time.time()
+
+            for pair in data.get("completed", []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    k, ts = pair
+                    if isinstance(ts, (int, float)) and now - ts <= COMPLETED_RETENTION_SEC:
+                        completed_task_times[k] = float(ts)
+
+            for pair in data.get("recently_attempted", []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    k, ts = pair
+                    if isinstance(ts, (int, float)) and now - ts <= 3600:
+                        recently_attempted[k] = float(ts)
+
+            for pair in data.get("missing_rows", []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    k, ts = pair
+                    if isinstance(ts, (int, float)) and now - ts <= 3600:
+                        missing_rows[k] = float(ts)
+
+            for pair in data.get("task_attempts", []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    k, v = pair
+                    if k in recently_attempted:
+                        task_attempts[k] = int(v)
+
+            for pair in data.get("attempted_reasons", []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    k, v = pair
+                    if k in recently_attempted:
+                        attempted_reasons[k] = str(v)
+
+            _prune_state_locked(now)
+            completed_task_ids.update(completed_task_times.keys())
+        log(f"♻️ تم استرجاع حالة سابقة: مكتمل={len(completed_task_ids)} محاولات={len(recently_attempted)}")
+        return True
+    except Exception as exc:
+        log(f"⚠️ خطأ أثناء استرجاع الحالة: {type(exc).__name__}")
+        return False
+
+
+def cleanup_memory(reason=""):
+    try:
+        with _state_lock:
+            before = len(recently_attempted) + len(missing_rows) + len(completed_task_times)
+            _prune_state_locked()
+            after = len(recently_attempted) + len(missing_rows) + len(completed_task_times)
+        gc.collect()
+        save_state()
+        mem = get_memory_mb()
+        tag = f" ({reason})" if reason else ""
+        log(f"🧹 تنظيف ذاكرة{tag} | removed={max(0, before - after)} | completed={len(completed_task_ids)} attempts={len(recently_attempted)} missing={len(missing_rows)} mem={mem:.0f}MB")
+    except Exception as exc:
+        log(f"⚠️ خطأ في تنظيف الذاكرة: {type(exc).__name__}")
+
+
+def mark_completed(tid):
+    with _state_lock:
+        completed_task_ids.add(tid)
+        completed_task_times[tid] = time.time()
+    save_state()
 
 
 # ============================================================
@@ -167,10 +342,9 @@ def dismiss_ig_popups(ig_page):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ HELPERS الجديدة
+# ✅ HELPERS
 # ═══════════════════════════════════════════════════════════════
 def _extract_username_from_target(target):
-    """يستخرج username من @username أو URL."""
     if not target:
         return ""
     target = str(target).strip()
@@ -186,7 +360,6 @@ def _extract_username_from_target(target):
 
 
 def _extract_username_from_url(url):
-    """يستخرج username من URL حالي."""
     if not url:
         return ""
     m = re.search(r'instagram\.com/([^/?#&]+)', url.lower())
@@ -340,13 +513,9 @@ def _click_follow_header_js(ig_page):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ FOLLOW — إصلاح جراحي كامل
+# ✅ FOLLOW
 # ═══════════════════════════════════════════════════════════════
 def perform_ig_follow(ig_page, target, task_id=""):
-    """
-    ✅ target هنا **يجب أن يكون @username** (ليس URL).
-    نُنشئ URL من username، ونتحقق من URL الصحيح.
-    """
     username = _extract_username_from_target(target)
     if not username:
         return False, "invalid_target"
@@ -363,7 +532,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
         dismiss_ig_popups(ig_page)
         ig_page.wait_for_timeout(400)
 
-        # ✅ فحص URL دقيق
         actual_username = _extract_username_from_url(ig_page.url)
         if actual_username and actual_username != username:
             inc_stat("tasks_url_mismatch")
@@ -375,7 +543,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
-        # State check with retries
         initial = 'unknown'
         for attempt in range(3):
             initial = _check_follow_state_js(ig_page)
@@ -398,7 +565,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
-        # ✅ PRIMARY: Playwright click (trusted events)
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -428,7 +594,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
 
         log(f"👆 [#{task_id}] click={click_method}")
 
-        # Poll UI
         log(f"⏳ [#{task_id}] انتظار التأكيد UI (poll حتى {FOLLOW_TIMEOUT}s)")
         deadline = time.time() + FOLLOW_TIMEOUT
         ui_confirmed = False
@@ -447,7 +612,6 @@ def perform_ig_follow(ig_page, target, task_id=""):
         if not ui_confirmed:
             return False, "follow_not_confirmed_ui"
 
-        # ✅ PERSISTENCE CHECK — يكشف optimistic UI
         if not VERIFY_PERSISTENCE:
             return True, "followed_ui_only"
 
@@ -468,17 +632,31 @@ def perform_ig_follow(ig_page, target, task_id=""):
             reload_ok = False
 
         if not reload_ok:
-            return True, "followed_ui_only"
+            log(f"⚠️ [#{task_id}] reload فشل - إعادة فتح البروفايل للتأكيد")
+            try:
+                ig_page.wait_for_timeout(2000)
+                ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                ig_page.wait_for_timeout(2200)
+                dismiss_ig_popups(ig_page)
+                ig_page.wait_for_timeout(400)
+                final_state = _check_follow_state_js(ig_page)
+                if final_state == 'following':
+                    return True, "followed_verified_after_reopen"
+                if final_state == 'follow':
+                    inc_stat("tasks_reverted")
+                    return False, "follow_reverted_confirmed"
+                return False, "follow_not_confirmed_after_reopen"
+            except Exception as e2:
+                log(f"⚠️ [#{task_id}] إعادة الفتح فشلت: {type(e2).__name__}")
+                return False, "follow_not_confirmed_reload_failed"
 
         final_state = _check_follow_state_js(ig_page)
         if final_state == 'following':
             return True, "followed_verified_persistent"
 
-        # ❌ Reverted — server reject
         log(f"❌ [#{task_id}] لم يستمر ({final_state}) — server reject")
         inc_stat("tasks_reverted")
 
-        # Retry once
         log(f"🔄 [#{task_id}] محاولة ثانية بعد revert")
         try:
             btn2 = ig_page.locator(
@@ -598,7 +776,7 @@ def _click_main_post_like(ig_page):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ LIKE — إصلاح مماثل
+# ✅ LIKE
 # ═══════════════════════════════════════════════════════════════
 def perform_ig_like(ig_page, target, task_id=""):
     url = extract_ig_target_url(target)
@@ -641,7 +819,6 @@ def perform_ig_like(ig_page, target, task_id=""):
         clicked = False
         click_method = "none"
 
-        # PRIMARY: Playwright
         try:
             loc = ig_page.locator(
                 "article svg[aria-label='Like'], main svg[aria-label='Like']"
@@ -669,7 +846,6 @@ def perform_ig_like(ig_page, target, task_id=""):
 
         log(f"👆 [#{task_id}] click={click_method}")
 
-        # Poll UI
         log(f"⏳ [#{task_id}] انتظار التأكيد (poll حتى {LIKE_TIMEOUT}s)")
         deadline = time.time() + LIKE_TIMEOUT
         ui_confirmed = False
@@ -688,7 +864,6 @@ def perform_ig_like(ig_page, target, task_id=""):
         if not ui_confirmed:
             return False, "like_not_confirmed"
 
-        # PERSISTENCE CHECK
         if not VERIFY_PERSISTENCE:
             return True, "liked_ui_only"
 
@@ -707,7 +882,26 @@ def perform_ig_like(ig_page, target, task_id=""):
             reload_ok = False
 
         if not reload_ok:
-            return True, "liked_ui_only"
+            log(f"⚠️ [#{task_id}] reload فشل - إعادة فتح البوست للتأكيد")
+            try:
+                ig_page.wait_for_timeout(2000)
+                ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                try:
+                    ig_page.wait_for_selector("article, main section", timeout=8000)
+                except Exception:
+                    pass
+                ig_page.wait_for_timeout(1500)
+                dismiss_ig_popups(ig_page)
+                final = _get_main_post_like_state(ig_page)
+                if final == 'liked':
+                    return True, "liked_verified_after_reopen"
+                if final == 'unliked':
+                    inc_stat("tasks_reverted")
+                    return False, "like_reverted_confirmed"
+                return False, "like_not_confirmed_after_reopen"
+            except Exception as e2:
+                log(f"⚠️ [#{task_id}] إعادة الفتح فشلت: {type(e2).__name__}")
+                return False, "like_not_confirmed_reload_failed"
 
         final = _get_main_post_like_state(ig_page)
         if final == 'liked':
@@ -716,7 +910,6 @@ def perform_ig_like(ig_page, target, task_id=""):
         log(f"❌ [#{task_id}] الإعجاب لم يستمر ({final})")
         inc_stat("tasks_reverted")
 
-        # Retry
         log(f"🔄 [#{task_id}] محاولة ثانية")
         try:
             loc2 = ig_page.locator(
@@ -822,7 +1015,7 @@ def page_has_break_message(pr_page):
 
 
 # ═══════════════════════════════════════════════════════════════
-# Stuck detection
+# Stuck detection & resolution
 # ═══════════════════════════════════════════════════════════════
 def _has_verify_button_js(pr_page):
     try:
@@ -873,6 +1066,18 @@ def _has_start_button_js(pr_page):
         return False
 
 
+def _has_open_stuck_button(pr_page):
+    try:
+        loc = pr_page.locator(
+            "button:has-text('فتح تلك المهمة'), "
+            "a:has-text('فتح تلك المهمة'), "
+            "button:has-text('مواصلة')"
+        ).first
+        return loc.count() > 0 and loc.is_visible(timeout=300)
+    except Exception:
+        return False
+
+
 def _task_is_stuck_initial(pr_page):
     try:
         if _has_verify_button_js(pr_page):
@@ -885,6 +1090,8 @@ def _task_is_stuck_initial(pr_page):
                 return False
         except Exception:
             pass
+        if _has_open_stuck_button(pr_page):
+            return True
         body = pr_page.locator("body").inner_text(timeout=1200) or ""
         return ("لديك مهمة أخرى قيد التنفيذ" in body
                 or "مهمة أخرى قيد التنفيذ" in body)
@@ -892,7 +1099,116 @@ def _task_is_stuck_initial(pr_page):
         return False
 
 
-def _resolve_stuck_task(pr_page):
+def _extract_any_ig_url(pr_page):
+    for scope in ["[role='dialog']", ".modal", "main", "body"]:
+        try:
+            loc = pr_page.locator(f"{scope} a.qb[data-go='do-open'], {scope} a[data-go='do-open']").first
+            if loc.count() > 0:
+                href = (loc.get_attribute("href") or "").strip()
+                if href and "instagram.com" in href:
+                    return href
+        except Exception:
+            pass
+        try:
+            loc = pr_page.locator(f"{scope} a[href*='instagram.com/']").first
+            if loc.count() > 0:
+                href = (loc.get_attribute("href") or "").strip()
+                if href and "instagram.com" in href:
+                    return href
+        except Exception:
+            pass
+
+    try:
+        result = pr_page.evaluate("""
+            () => {
+                for (const inp of document.querySelectorAll('input')) {
+                    const v = (inp.value || '').trim();
+                    if (v.includes('instagram.com')) return v;
+                }
+                return null;
+            }
+        """)
+        if result:
+            return result
+    except Exception:
+        pass
+
+    for scope in ["[role='dialog']", "main", "body"]:
+        try:
+            body = pr_page.locator(scope).first.inner_text(timeout=1500) or ""
+            m = re.search(r'(https?://(?:www\.)?instagram\.com/[^\s\'"<>]+)', body)
+            if m:
+                return m.group(1).rstrip('.,;:!?')
+        except Exception:
+            pass
+
+    return None
+
+
+def _extract_stuck_info(pr_page):
+    action = None
+    target = ""
+    body = ""
+    for scope in ["[role='dialog']", ".modal", "main", "body"]:
+        try:
+            loc = pr_page.locator(scope).first
+            if loc.count() > 0:
+                text = loc.inner_text(timeout=1500) or ""
+                if text and len(text) > 20:
+                    body = text
+                    if "متابعة" in text or "إعجاب" in text or "instagram" in text.lower():
+                        break
+        except Exception:
+            pass
+
+    head = body[:600] if body else ""
+
+    if "متابعة" in head and "إلغاء المتابعة" not in head and "إلغاء متابعة" not in head:
+        action = "follow"
+    elif ("إعجاب" in head or "لايك" in head or "أعجب" in head) and "إلغاء الإعجاب" not in head:
+        action = "like"
+
+    ig_url = _extract_any_ig_url(pr_page)
+
+    if action == "follow":
+        if ig_url:
+            m = re.search(r'instagram\.com/([^/?#&]+)', ig_url)
+            if m:
+                u = m.group(1).lower()
+                if u not in ("p", "reel", "tv", "reels", "explore", "accounts", "stories"):
+                    target = f"@{u}"
+        if not target:
+            m = re.search(r'@([a-zA-Z0-9._]{2,30})', body)
+            if m:
+                target = f"@{m.group(1)}"
+    elif action == "like":
+        if ig_url:
+            target = ig_url
+        else:
+            m = re.search(r'(https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/[^\s\'"<>]+)', body)
+            if m:
+                target = m.group(1)
+
+    if not action and ig_url:
+        if any(p in ig_url for p in ("/p/", "/reel/", "/tv/")):
+            action = "like"
+        else:
+            action = "follow"
+
+    if action == "like" and not target and ig_url:
+        target = ig_url
+
+    if action == "follow" and not target and ig_url:
+        m = re.search(r'instagram\.com/([^/?#&]+)', ig_url)
+        if m:
+            u = m.group(1).lower()
+            if u not in ("p", "reel", "tv", "reels", "explore", "accounts", "stories"):
+                target = f"@{u}"
+
+    return action, target
+
+
+def _resolve_stuck_task(pr_page, browser, ig_cookies):
     if not _task_is_stuck_initial(pr_page):
         return False
 
@@ -905,27 +1221,134 @@ def _resolve_stuck_task(pr_page):
     ], timeout_ms=3000)
 
     if opened:
-        log("📂 فُتحت")
-        deadline = time.time() + 8
-        while time.time() < deadline:
-            if _has_verify_button_js(pr_page) or _has_start_button_js(pr_page):
-                break
-            pr_page.wait_for_timeout(400)
+        log("📂 فُتحت المهمة المعلقة")
+        pr_page.wait_for_timeout(2500)
+    else:
+        log("ℹ️ لا زر 'فتح تلك المهمة' — المهمة مفتوحة بالفعل")
+
+    if _has_start_button_js(pr_page):
+        _click_if_visible(pr_page, [
+            "button.btn-p[data-go='start']", "[data-go='start']",
+            "button:has-text('بدء')", "a:has-text('بدء')",
+        ])
+        pr_page.wait_for_timeout(800)
+
+    deadline = time.time() + 8
+    while time.time() < deadline:
         if _has_verify_button_js(pr_page):
-            log("🔘 تحقق")
-            _click_verify_button(pr_page)
-            pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
+            break
+        pr_page.wait_for_timeout(400)
+
+    if not _has_verify_button_js(pr_page):
+        log("⚠️ لا يوجد زر تحقق — إلغاء المهمة")
+        _cancel_task(pr_page, "stuck")
+        deadline = time.time() + 5
+        while time.time() < deadline:
             if not _task_is_stuck_initial(pr_page):
                 inc_stat("tasks_stuck_resolved")
+                log("✅ حُلّت بالإلغاء")
+                _request_force_reload()
                 return True
+            pr_page.wait_for_timeout(400)
+        try:
+            pr_page.reload(wait_until="domcontentloaded", timeout=20000)
+            pr_page.wait_for_timeout(2000)
+        except Exception:
+            pass
+        inc_stat("tasks_stuck_resolved")
+        _request_force_reload()
+        return True
 
-    log("🚫 إلغاء")
-    _cancel_task(pr_page, "stuck")
+    action, target = _extract_stuck_info(pr_page)
+    log(f"🎯 مهمة معلقة: action={action} target={target or '(غير معروف)'}")
+
+    exec_action = action
+    exec_target = target
+
+    if browser and ig_cookies and (not exec_action or not exec_target):
+        ig_url = _extract_any_ig_url(pr_page)
+        if ig_url:
+            if any(p in ig_url for p in ("/p/", "/reel/", "/tv/")):
+                exec_action = "like"
+                exec_target = ig_url
+            else:
+                exec_action = "follow"
+                m = re.search(r'instagram\.com/([^/?#&]+)', ig_url)
+                if m:
+                    u = m.group(1).lower()
+                    if u not in ("p", "reel", "tv", "reels", "explore", "accounts", "stories"):
+                        exec_target = f"@{u}"
+                if not exec_target:
+                    exec_target = ig_url
+            log(f"🔗 Fallback: action={exec_action} target={exec_target}")
+
+    ig_ok = False
+    ig_reason = "skipped"
+
+    if exec_action in ("follow", "like") and exec_target and browser and ig_cookies:
+        log(f"🔄 تنفيذ {exec_action} على IG: {exec_target[:80]}")
+        ig_ctx = None
+        ig_page = None
+        try:
+            ig_ctx = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                locale="en-US",
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            apply_optional_routing(ig_ctx)
+            ig_ctx.add_cookies(ig_cookies)
+            ig_page = ig_ctx.new_page()
+            if exec_action == "follow":
+                ig_ok, ig_reason = perform_ig_follow(ig_page, exec_target, task_id="stuck")
+            elif exec_action == "like":
+                ig_ok, ig_reason = perform_ig_like(ig_page, exec_target, task_id="stuck")
+        except Exception as e:
+            log(f"⚠️ خطأ IG للمعلقة: {type(e).__name__}")
+            ig_reason = f"error_{type(e).__name__}"
+        finally:
+            _close_temp_ig(ig_ctx, ig_page)
+
+        log(f"🔒 IG للمعلقة: {'✓ مؤكد' if ig_ok else '✗ فشل'} ({ig_reason})")
+    else:
+        log("⚠️ لا يمكن تحديد إجراء/هدف للمهمة المعلقة")
+
+    if ig_ok is True:
+        log("🔘 ضغط تحقق على المهمة المعلقة (IG مؤكد)")
+        verified = False
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if _click_verify_button(pr_page):
+                verified = True
+                break
+            pr_page.wait_for_timeout(500)
+
+        if verified:
+            log("⏳ انتظار استجابة PR.SOCIAL بعد التحقق...")
+            check_deadline = time.time() + max(VERIFY_RESPONSE_WAIT, 8)
+            while time.time() < check_deadline:
+                if not _task_is_stuck_initial(pr_page):
+                    inc_stat("tasks_stuck_resolved")
+                    log("✅✅ حُلّت: IG مؤكد + تحقق")
+                    _request_force_reload()
+                    return True
+                pr_page.wait_for_timeout(500)
+
+        log("🚫 التحقق لم يحل المهمة المعلقة رغم تأكيد IG - إلغاء")
+        _cancel_task(pr_page, "stuck")
+    else:
+        log(f"🚫 IG لم يتأكد ({ig_reason}) - إلغاء بدون تحقق")
+        _cancel_task(pr_page, "stuck")
 
     deadline = time.time() + 5
     while time.time() < deadline:
         if not _task_is_stuck_initial(pr_page):
             inc_stat("tasks_stuck_resolved")
+            log("✅ حُلّت بالإلغاء")
+            _request_force_reload()
             return True
         pr_page.wait_for_timeout(400)
 
@@ -935,6 +1358,8 @@ def _resolve_stuck_task(pr_page):
         pr_page.wait_for_timeout(2500)
     except Exception:
         pass
+    inc_stat("tasks_stuck_resolved")
+    _request_force_reload()
     return True
 
 
@@ -989,10 +1414,9 @@ def _click_verify_button(pr_page):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ استخراج URL — للـ LIKE فقط (follow يستخدم target مباشرة)
+# ✅ استخراج URL — للـ LIKE فقط
 # ═══════════════════════════════════════════════════════════════
 def _extract_like_url(pr_page):
-    # 1. do-open
     try:
         loc = pr_page.locator("a.qb[data-go='do-open'], a[data-go='do-open']").first
         if loc.count() > 0:
@@ -1002,7 +1426,6 @@ def _extract_like_url(pr_page):
     except Exception:
         pass
 
-    # 2. Any post link
     try:
         loc = pr_page.locator(
             "a[href*='instagram.com/p/'], a[href*='instagram.com/reel/'], a[href*='instagram.com/tv/']"
@@ -1014,7 +1437,6 @@ def _extract_like_url(pr_page):
     except Exception:
         pass
 
-    # 3. Input fields
     try:
         result = pr_page.evaluate("""
             () => {
@@ -1033,7 +1455,6 @@ def _extract_like_url(pr_page):
     except Exception:
         pass
 
-    # 4. Text regex
     try:
         body = pr_page.locator("main, [role='dialog']").first.inner_text(timeout=1200) or ""
         m = re.search(r'(https?://(?:www\.)?instagram\.com/(?:p|reel|tv)/[^\s\'"<>]+)', body)
@@ -1124,7 +1545,7 @@ def _is_task_in_panel(pr_page, target):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ CORE — منطق صحيح: follow يستخدم target مباشرة
+# ✅ CORE
 # ═══════════════════════════════════════════════════════════════
 def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
     task_id = row.get("id")
@@ -1137,7 +1558,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
     attempts = task_attempts.get(task_id, 0)
     if attempts >= MAX_ATTEMPTS_PER_TASK:
-        completed_task_ids.add(task_id)
+        mark_completed(task_id)
         return None
 
     if task_id in recently_attempted:
@@ -1159,23 +1580,24 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         recently_attempted[task_id] = now
         attempted_reasons[task_id] = "skip"
         log(f"⏭️ صف #{task_id} غير موجود")
+        save_state()
         return None
 
     recently_attempted[task_id] = now
     task_attempts[task_id] = attempts + 1
     log(f"▶️ بدء #{task_id} | {action} | {target or '(بدون)'} (محاولة {attempts+1}/{MAX_ATTEMPTS_PER_TASK})")
+    save_state()
 
     if site_wait_sec > 0:
         pr_page.wait_for_timeout(int(site_wait_sec * 1000))
 
-    # STEP 1: stuck check before opening
     if _task_is_stuck_initial(pr_page):
         log(f"⚠️ stuck قبل #{task_id}")
-        _resolve_stuck_task(pr_page)
+        _resolve_stuck_task(pr_page, browser, ig_cookies)
         attempted_reasons[task_id] = "skip"
+        save_state()
         return None
 
-    # STEP 2: select + start
     if row_exists:
         row_btn = pr_page.locator(
             f"button.trow[data-row='{task_id}'], [data-row='{task_id}']"
@@ -1197,7 +1619,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if started:
         log(f"✅ بدء #{task_id}")
 
-    # STEP 3: wait for verify button
     log(f"⏳ انتظار زر التحقق (poll حتى {VERIFY_BUTTON_TIMEOUT}s)...")
     deadline = time.time() + VERIFY_BUTTON_TIMEOUT
     verify_found = False
@@ -1214,31 +1635,29 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if not verify_found:
         if _task_is_stuck_initial(pr_page):
             log(f"⚠️ stuck حقيقي بعد timeout #{task_id}")
-            _resolve_stuck_task(pr_page)
+            _resolve_stuck_task(pr_page, browser, ig_cookies)
             attempted_reasons[task_id] = "skip"
+            save_state()
             return None
 
         log(f"⏭️ لا زر تحقق بعد {VERIFY_BUTTON_TIMEOUT}s")
         inc_stat("tasks_no_verify_button")
         missing_rows[task_id] = time.time()
         attempted_reasons[task_id] = "skip"
+        save_state()
         _click_if_visible(pr_page, ["[data-go='next']", "button:has-text('المهمة التالية')"])
         return None
 
-    # ═══════════════════════════════════════════════════════════
-    # ✅ STEP 4: تحديد target/VG URL
-    # ═══════════════════════════════════════════════════════════
     if action == "follow":
-        # ✅ follow: نستخدم @username مباشرة — لا نقرأ do-open!
         username = _extract_username_from_target(target)
         if not username:
             log(f"⏭️ هدف غير صالح: '{target}' - تخطي")
             inc_stat("tasks_skipped")
             attempted_reasons[task_id] = "skip"
             missing_rows[task_id] = time.time()
+            save_state()
             _click_if_visible(pr_page, ["[data-go='next']"])
             return None
-        # نُمرر @username (perform_ig_follow يبني URL ويصحح)
         ig_target = f"@{username}"
         log(f"🎯 @{username}")
 
@@ -1249,6 +1668,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             inc_stat("tasks_no_url")
             attempted_reasons[task_id] = "no_url"
             missing_rows[task_id] = time.time()
+            save_state()
             _click_if_visible(pr_page, ["[data-go='next']"])
             return None
         ig_target = ig_url
@@ -1257,7 +1677,6 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⏭️ action غير مدعوم: {action}")
         return None
 
-    # STEP 5: execute
     ig_ctx = None
     ig_page = None
     ok = False
@@ -1286,41 +1705,21 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
-    # STEP 6: post-execution
     if not ok:
         if reason in ("url_mismatch", "ig_challenge", "ig_captcha", "ig_suspended"):
             log(f"🚫 خطأ حرج ({reason}) - إلغاء")
             _cancel_task(pr_page, task_id)
             attempted_reasons[task_id] = "mismatch"
+            save_state()
             return False
 
-        # Try verify anyway
-        log(f"🔄 تحقق رغم فشل IG")
-        verified = False
-        deadline = time.time() + 3
-        while time.time() < deadline:
-            if _click_verify_button(pr_page):
-                verified = True
-                break
-            pr_page.wait_for_timeout(400)
-
-        if verified:
-            log(f"🔘 تحقق بعد الفشل")
-            pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
-            if not _task_is_stuck_initial(pr_page) and not _has_verify_button_js(pr_page):
-                log(f"✅ الموقع قَبِل #{task_id}")
-                inc_stat("tasks_verified_after_fail")
-                completed_task_ids.add(task_id)
-                _click_if_visible(pr_page, ["[data-go='next']"])
-                return True
-
-        log(f"🚫 التحقق رفض - إلغاء")
+        log(f"🚫 IG لم يؤكد ({reason}) - إلغاء بدون تحقق")
         _cancel_task(pr_page, task_id)
         attempted_reasons[task_id] = "fail"
-        _click_if_visible(pr_page, ["[data-go='next']"])
+        save_state()
+        _click_if_visible(pr_page, ["[data-go='next']", "button:has-text('المهمة التالية')"])
         return False
 
-    # Success
     log(f"✅ IG أكد ({reason}) - تحقق...")
 
     checked = False
@@ -1345,7 +1744,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         log(f"⏭️ التالي")
 
     if checked:
-        completed_task_ids.add(task_id)
+        mark_completed(task_id)
         return True
 
     return False
@@ -1381,15 +1780,13 @@ def worker_loop():
         log("🛑 يجب ضبط COOKIES")
         return
 
-    consecutive_empty = 0
-    last_reload_time = 0
-    last_today_sum = 0.0
-    last_today_tasks = 0
-    completed_since_check = 0
-    force_reload = False
+    load_state()
+    cleanup_memory("startup")
+    last_cleanup_time = time.time()
 
     while True:
         browser = None
+        restart_browser_reason = None
         try:
             with sync_playwright() as p:
                 browser = launch_browser(p)
@@ -1425,6 +1822,7 @@ def worker_loop():
                         set_stat("status", "ig_session_invalid")
                         _close_temp_ig(ig_ctx_check, ig_page_check)
                         browser.close()
+                        browser = None
                         time.sleep(LOOP_IDLE_SECONDS)
                         continue
                 finally:
@@ -1434,6 +1832,7 @@ def worker_loop():
                 if not cab:
                     set_stat("status", "pr_session_invalid")
                     browser.close()
+                    browser = None
                     time.sleep(LOOP_IDLE_SECONDS)
                     continue
 
@@ -1441,10 +1840,40 @@ def worker_loop():
                 log("🚀 بدء الحلقة")
                 last_reload_time = time.time()
 
+                consecutive_empty = 0
+                last_today_sum = 0.0
+                last_today_tasks = 0
+                completed_since_check = 0
+                force_reload = False
+
+                tasks_since_restart = 0
+                browser_started_at = time.time()
+
                 while True:
+                    if time.time() - last_cleanup_time > CLEANUP_INTERVAL_SEC:
+                        cleanup_memory("periodic")
+                        last_cleanup_time = time.time()
+
+                    mem_now = get_memory_mb()
+                    if mem_now >= MEMORY_MAX_MB:
+                        restart_browser_reason = f"memory_{mem_now:.0f}MB"
+                        log(f"♻️ إعادة تشغيل المتصفح: {restart_browser_reason}")
+                        break
+
+                    if tasks_since_restart >= BROWSER_RESTART_EVERY_N_TASKS:
+                        restart_browser_reason = f"tasks_{tasks_since_restart}"
+                        log(f"♻️ إعادة تشغيل المتصفح: {restart_browser_reason}")
+                        break
+
+                    if time.time() - browser_started_at >= BROWSER_RESTART_EVERY_SECONDS:
+                        restart_browser_reason = f"age_{int(time.time() - browser_started_at)}s"
+                        log(f"♻️ إعادة تشغيل المتصفح: {restart_browser_reason}")
+                        break
+
                     if _task_is_stuck_initial(pr_page):
                         log("🔍 stuck at cycle start")
-                        _resolve_stuck_task(pr_page)
+                        _resolve_stuck_task(pr_page, browser, ig_cookies)
+                        _consume_force_reload()
                         force_reload = True
                         continue
 
@@ -1547,6 +1976,10 @@ def worker_loop():
                     consecutive_skips = 0
 
                     while processed < MAX_TASKS_PER_CYCLE:
+                        if time.time() - last_cleanup_time > CLEANUP_INTERVAL_SEC:
+                            cleanup_memory("periodic_task")
+                            last_cleanup_time = time.time()
+
                         if page_has_break_message(pr_page):
                             break
 
@@ -1582,7 +2015,7 @@ def worker_loop():
                                 if time.time() - missing_rows[tid] < MISSING_ROW_COOLDOWN_SEC:
                                     continue
                             if task_attempts.get(tid, 0) >= MAX_ATTEMPTS_PER_TASK:
-                                completed_task_ids.add(tid)
+                                mark_completed(tid)
                                 continue
                             next_row = r
                             break
@@ -1597,6 +2030,11 @@ def worker_loop():
                             pr_page, browser, ig_cookies, next_row,
                             site_wait_sec=site_wait,
                         )
+
+                        if _consume_force_reload():
+                            log("🔄 إعادة تحميل قائمة المهام بعد حل مهمة معلقة")
+                            force_reload = True
+                            break
 
                         if _task_is_stuck_initial(pr_page):
                             log("🔍 stuck بعد المهمة")
@@ -1622,6 +2060,26 @@ def worker_loop():
                             consecutive_skips = 0
 
                         processed += 1
+                        tasks_since_restart += 1
+
+                        mem_now = get_memory_mb()
+                        if mem_now >= MEMORY_MAX_MB:
+                            restart_browser_reason = f"memory_{mem_now:.0f}MB"
+                            log(f"♻️ إعادة تشغيل المتصفح: {restart_browser_reason}")
+                            break
+
+                        if tasks_since_restart >= BROWSER_RESTART_EVERY_N_TASKS:
+                            restart_browser_reason = f"tasks_{tasks_since_restart}"
+                            log(f"♻️ إعادة تشغيل المتصفح: {restart_browser_reason}")
+                            break
+
+                        if time.time() - browser_started_at >= BROWSER_RESTART_EVERY_SECONDS:
+                            restart_browser_reason = f"age_{int(time.time() - browser_started_at)}s"
+                            log(f"♻️ إعادة تشغيل المتصفح: {restart_browser_reason}")
+                            break
+
+                    if restart_browser_reason:
+                        break
 
                     s = get_stats()
                     log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} تحقق_بعد_فشل={s['tasks_verified_after_fail']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
@@ -1632,6 +2090,26 @@ def worker_loop():
                             cab = fresh
                             last_reload_time = time.time()
 
+                if restart_browser_reason:
+                    log(f"♻️ إنهاء جلسة المتصفح: {restart_browser_reason}")
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+                    browser = None
+                    gc.collect()
+                    cleanup_memory("before_browser_restart")
+                    time.sleep(3)
+
+        except MemoryError as exc:
+            log(f"🧠 MemoryError: {exc} - إعادة تشغيل العملية")
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            save_state()
+            os._exit(1)
         except PlaywrightTimeoutError as exc:
             log(f"⏳ مهلة: {exc}")
             try:
@@ -1648,6 +2126,22 @@ def worker_loop():
             except Exception:
                 pass
             time.sleep(5)
+        finally:
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            browser = None
+            gc.collect()
+            save_state()
+            try:
+                log(f"🧠 الذاكرة بعد إغلاق المتصفح: {get_memory_mb():.0f}MB")
+            except Exception:
+                pass
+
+
+atexit.register(save_state)
 
 
 # ============================================================
@@ -1657,13 +2151,17 @@ app = Flask(__name__)
 
 
 def start_worker_once():
-    global worker_started
+    global worker_started, worker_thread
     with worker_lock:
-        if worker_started:
+        if worker_thread is not None and worker_thread.is_alive():
             return
         worker_started = True
-        t = threading.Thread(target=worker_loop, name="prsocial-web-worker", daemon=True)
-        t.start()
+        worker_thread = threading.Thread(
+            target=worker_loop,
+            name="prsocial-web-worker",
+            daemon=True,
+        )
+        worker_thread.start()
 
 
 @app.before_request
@@ -1688,12 +2186,15 @@ def health():
         "tasks_skipped": s.get("tasks_skipped"),
         "tasks_reverted": s.get("tasks_reverted"),
         "tasks_url_mismatch": s.get("tasks_url_mismatch"),
+        "tasks_stuck_resolved": s.get("tasks_stuck_resolved"),
         "today_sum": s.get("today_sum"),
         "today_tasks": s.get("today_tasks"),
+        "memory_mb": round(get_memory_mb(), 1),
     })
 
 
 if __name__ == "__main__":
+    start_worker_once()
     app.run(
         host="0.0.0.0",
         port=int(os.getenv("PORT", "10000")),
