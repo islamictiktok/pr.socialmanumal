@@ -481,6 +481,183 @@ def _ig_api_verify_like(ig_page, shortcode):
         return {"ok": False, "error": str(e)}
 
 
+def _extract_user_id_from_page(ig_page, username):
+    """استخراج user_id من صفحة البروفايل (embedded JSON)"""
+    try:
+        return ig_page.evaluate("""
+            (username) => {
+                for (const s of document.querySelectorAll('script[type="application/json"]')) {
+                    const text = s.textContent || '';
+                    if (!text.includes(username)) continue;
+                    try {
+                        const data = JSON.parse(text);
+                        function find(obj, depth) {
+                            if (depth > 8 || !obj || typeof obj !== 'object') return null;
+                            if (obj.username === username && obj.id) return String(obj.id);
+                            for (const k in obj) {
+                                const r = find(obj[k], depth + 1);
+                                if (r) return r;
+                            }
+                            return null;
+                        }
+                        const found = find(data, 0);
+                        if (found) return found;
+                    } catch(e) {}
+                }
+                // Fallback: meta tags
+                const metas = document.querySelectorAll('meta[property="al:ios:url"], meta[property="al:android:url"]');
+                for (const m of metas) {
+                    const url = m.content || '';
+                    const match = url.match(/user\\?id=(\\d+)/);
+                    if (match) return match[1];
+                }
+                return null;
+            }
+        """, username)
+    except Exception:
+        return None
+
+
+def _ig_api_friendship_show(ig_page, user_id):
+    """friendships/show API — أكثر موثوقية من web_profile_info"""
+    try:
+        return ig_page.evaluate("""
+            async (uid) => {
+                try {
+                    const resp = await fetch(
+                        `/api/v1/friendships/show/${uid}/`,
+                        {
+                            headers: {
+                                'X-IG-App-ID': '936619743392459',
+                                'X-Requested-With': 'XMLHttpRequest'
+                            },
+                            credentials: 'include'
+                        }
+                    );
+                    if (!resp.ok) return {ok: false, status: resp.status};
+                    const d = await resp.json();
+                    return {
+                        ok: true,
+                        following: d.following === true,
+                        requested: d.outgoing_request === true || d.requested === true,
+                        is_private: d.is_private === true
+                    };
+                } catch(e) {
+                    return {ok: false, error: String(e)};
+                }
+            }
+        """, user_id)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _ig_api_media_info_like(ig_page, media_id):
+    """media/info API — يرجّع has_liked من السيرفر"""
+    try:
+        return ig_page.evaluate("""
+            async (mid) => {
+                try {
+                    const resp = await fetch(
+                        `/api/v1/media/${mid}/info/`,
+                        {
+                            headers: {
+                                'X-IG-App-ID': '936619743392459',
+                                'X-Requested-With': 'XMLHttpRequest'
+                            },
+                            credentials: 'include'
+                        }
+                    );
+                    if (!resp.ok) return {ok: false, status: resp.status};
+                    const d = await resp.json();
+                    const item = (d.items || [])[0] || {};
+                    if (typeof item.has_liked === 'boolean') {
+                        return {ok: true, liked: item.has_liked};
+                    }
+                    return {ok: false};
+                } catch(e) {
+                    return {ok: false, error: String(e)};
+                }
+            }
+        """, media_id)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _fresh_verify_follow(browser, ig_cookies, username, task_id):
+    """فتح سياق متصفح جديد كلياً للتحقق النهائي من المتابعة"""
+    ctx = None
+    page = None
+    try:
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(ctx)
+        ctx.add_cookies(ig_cookies)
+        page = ctx.new_page()
+
+        url = f"https://www.instagram.com/{username}/"
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        dismiss_ig_popups(page)
+        page.wait_for_timeout(500)
+
+        state = _check_follow_state_js(page)
+        log(f"🔍 [#{task_id}] fresh context: {state}")
+        return state
+    except Exception as e:
+        log(f"⚠️ [#{task_id}] fresh context error: {type(e).__name__}")
+        return "unknown"
+    finally:
+        _close_temp_ig(ctx, page)
+
+
+def _fresh_verify_like(browser, ig_cookies, url, task_id):
+    """فتح سياق جديد كلياً للتحقق النهائي من الإعجاب"""
+    ctx = None
+    page = None
+    try:
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(ctx)
+        ctx.add_cookies(ig_cookies)
+        page = ctx.new_page()
+
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        dismiss_ig_popups(page)
+        page.wait_for_timeout(500)
+
+        state = _get_main_post_like_state(page)
+        log(f"🔍 [#{task_id}] fresh context: {state}")
+        return state
+    except Exception as e:
+        log(f"⚠️ [#{task_id}] fresh context error: {type(e).__name__}")
+        return "unknown"
+    finally:
+        _close_temp_ig(ctx, page)
+
+
 # ============================================================
 # Instagram
 # ============================================================
@@ -639,10 +816,7 @@ def _click_follow_header_js(ig_page):
         return False
 
 
-# ═══════════════════════════════════════════════════════════════
-# ✅ FIXED: perform_ig_follow with API verification
-# ═══════════════════════════════════════════════════════════════
-def perform_ig_follow(ig_page, target, task_id=""):
+def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None):
     username = _extract_username_from_target(target)
     if not username:
         return False, "invalid_target"
@@ -670,24 +844,26 @@ def perform_ig_follow(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP A: API check FIRST (authoritative)
-        # ═══════════════════════════════════════════════════════════
-        api_initial = _ig_api_verify_follow(ig_page, username)
-        if api_initial.get("ok"):
-            if api_initial.get("followed") is True:
-                log(f"✅ [#{task_id}] API confirms: already following @{username}")
-                return True, "already_following_api"
-            if api_initial.get("requested") is True:
-                log(f"⚠️ [#{task_id}] API shows REQUESTED (pending) — follow not completed")
-                return False, "follow_requested_pending"
-            log(f"ℹ️ [#{task_id}] API confirms: NOT following @{username} — will click")
-        else:
-            log(f"⚠️ [#{task_id}] API check unavailable: {api_initial.get('status', api_initial.get('error', 'unknown'))}")
+        # استخراج user_id مبكراً
+        user_id = _extract_user_id_from_page(ig_page, username)
+        if user_id:
+            log(f"ℹ️ [#{task_id}] user_id={user_id}")
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP B: UI state check (only if API unavailable)
-        # ═══════════════════════════════════════════════════════════
+        # ═══ STEP A: friendships/show API (الأوثق) ═══
+        if user_id:
+            api_initial = _ig_api_friendship_show(ig_page, user_id)
+            if api_initial.get("ok"):
+                if api_initial.get("following") is True:
+                    log(f"✅ [#{task_id}] friendships/show: already following")
+                    return True, "already_following_api_show"
+                if api_initial.get("requested") is True:
+                    log(f"⚠️ [#{task_id}] friendships/show: REQUESTED pending")
+                    return False, "follow_requested_pending"
+                log(f"ℹ️ [#{task_id}] friendships/show: not following — will click")
+            else:
+                log(f"⚠️ [#{task_id}] friendships/show unavailable: {api_initial.get('status', api_initial.get('error', 'unknown'))}")
+
+        # ═══ STEP B: UI state ═══
         initial = 'unknown'
         for attempt in range(3):
             initial = _check_follow_state_js(ig_page)
@@ -706,18 +882,11 @@ def perform_ig_follow(ig_page, target, task_id=""):
         log(f"📊 [#{task_id}] حالة UI: {initial} (@{username})")
 
         if initial == 'following':
-            # Only trust UI if API was unavailable
-            if api_initial.get("ok") and api_initial.get("followed") is False:
-                log(f"⚠️ [#{task_id}] UI says following but API says NOT — proceeding to click")
-                initial = 'follow'
-            else:
-                return True, "already_following"
+            return True, "already_following"
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP C: Click Follow
-        # ═══════════════════════════════════════════════════════════
+        # ═══ STEP C: Click Follow ═══
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -747,9 +916,7 @@ def perform_ig_follow(ig_page, target, task_id=""):
 
         log(f"👆 [#{task_id}] click={click_method}")
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP D: Wait for UI confirmation
-        # ═══════════════════════════════════════════════════════════
+        # ═══ STEP D: انتظار UI ═══
         log(f"⏳ [#{task_id}] انتظار التأكيد UI (poll حتى {FOLLOW_TIMEOUT}s)")
         deadline = time.time() + FOLLOW_TIMEOUT
         ui_confirmed = False
@@ -768,147 +935,89 @@ def perform_ig_follow(ig_page, target, task_id=""):
         if not ui_confirmed:
             return False, "follow_not_confirmed_ui"
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP E: API verification (authoritative)
-        # ═══════════════════════════════════════════════════════════
-        log(f"⏳ [#{task_id}] انتظار تحديث API (poll حتى 8s)")
-        api_confirmed = False
-        api_pending = False
-        api_deadline = time.time() + 8
-        while time.time() < api_deadline:
-            api_check = _ig_api_verify_follow(ig_page, username)
-            if api_check.get("ok"):
-                if api_check.get("followed") is True:
-                    api_confirmed = True
-                    log(f"✅✅ [#{task_id}] API confirms follow (server truth)")
-                    break
-                if api_check.get("requested") is True:
-                    api_pending = True
-                    break
-            ig_page.wait_for_timeout(1000)
+        # ═══ STEP E: friendships/show API (الحكم النهائي) ═══
+        if user_id:
+            log(f"⏳ [#{task_id}] انتظار friendships/show (poll حتى 20s)")
+            api_deadline = time.time() + 20
+            api_confirmed = False
+            api_pending = False
+            while time.time() < api_deadline:
+                api_check = _ig_api_friendship_show(ig_page, user_id)
+                if api_check.get("ok"):
+                    if api_check.get("following") is True:
+                        api_confirmed = True
+                        log(f"✅✅ [#{task_id}] friendships/show يؤكد المتابعة")
+                        break
+                    if api_check.get("requested") is True:
+                        api_pending = True
+                        break
+                ig_page.wait_for_timeout(1500)
 
-        if api_pending:
-            log(f"⚠️ [#{task_id}] API says REQUESTED (pending) — treat as failure")
-            inc_stat("tasks_reverted")
-            return False, "follow_requested_pending"
-
-        if api_confirmed:
-            # Extra safety: still do reload check to catch regressions
-            if not VERIFY_PERSISTENCE:
-                return True, "followed_api_confirmed"
-            log(f"🔍 [#{task_id}] reload للتأكيد النهائي...")
-            ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-            try:
-                ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-                try:
-                    ig_page.wait_for_selector("main, header", timeout=6000)
-                except Exception:
-                    pass
-                ig_page.wait_for_timeout(800)
-                dismiss_ig_popups(ig_page)
-                ig_page.wait_for_timeout(400)
-            except Exception as exc:
-                log(f"⚠️ [#{task_id}] reload فشل: {exc}")
-                return True, "followed_api_confirmed"
-
-            # After reload: check BOTH api and UI
-            api_after = _ig_api_verify_follow(ig_page, username)
-            if api_after.get("ok") and api_after.get("followed") is True:
-                return True, "followed_verified_api_and_reload"
-            # API failed - check UI
-            ui_after = _check_follow_state_js(ig_page)
-            if ui_after == 'following':
-                return True, "followed_verified_ui_after_reload"
-            if ui_after == 'follow':
+            if api_pending:
+                log(f"⚠️ [#{task_id}] friendships/show: REQUESTED — المتابعة لم تكتمل")
                 inc_stat("tasks_reverted")
-                log(f"❌ [#{task_id}] after reload: UI shows follow, API doesn't confirm")
-                return False, "follow_reverted_confirmed"
-            # Unknown state after reload
-            log(f"⚠️ [#{task_id}] after reload: state unknown, trusting API")
-            return True, "followed_api_confirmed"
+                return False, "follow_requested_pending_after_click"
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP F: API did not confirm — fall back to reload verification
-        # ═══════════════════════════════════════════════════════════
-        log(f"⚠️ [#{task_id}] API لم يؤكد — التحقق عبر reload")
-        if not VERIFY_PERSISTENCE:
-            return True, "followed_ui_only"
+            if api_confirmed:
+                # انتظار إضافي للكشف عن أي reversion
+                log(f"⏳ [#{task_id}] انتظار 10s للتحقق من الاستمرارية")
+                ig_page.wait_for_timeout(10000)
+                api_check2 = _ig_api_friendship_show(ig_page, user_id)
+                if api_check2.get("ok") and api_check2.get("following") is False:
+                    log(f"❌ [#{task_id}] friendships/show: REVERTED بعد 10s")
+                    inc_stat("tasks_reverted")
+                    return False, "follow_reverted_after_10s"
+                return True, "followed_api_show_confirmed"
 
-        log(f"🔍 [#{task_id}] التحقق من الاستمرارية (reload)...")
-        ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-        reload_ok = True
+            log(f"⚠️ [#{task_id}] friendships/show لم يؤكد خلال 20s")
+
+        # ═══ STEP F: تحقق متعدد الطبقات ═══
+        # انتظار 15s للكشف عن revert
+        log(f"⏳ [#{task_id}] انتظار 15s ثم reload للتحقق")
+        ig_page.wait_for_timeout(15000)
+
         try:
-            ig_page.reload(wait_until="domcontentloaded", timeout=15000)
+            ig_page.reload(wait_until="domcontentloaded", timeout=20000)
             try:
-                ig_page.wait_for_selector("main, header", timeout=6000)
+                ig_page.wait_for_load_state("networkidle", timeout=10000)
             except Exception:
                 pass
-            ig_page.wait_for_timeout(800)
+            ig_page.wait_for_timeout(2500)
             dismiss_ig_popups(ig_page)
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(500)
         except Exception as exc:
             log(f"⚠️ [#{task_id}] reload فشل: {exc}")
-            reload_ok = False
-
-        if not reload_ok:
-            # Fall back to API-only success
-            if api_initial.get("ok") or api_confirmed:
-                return True, "followed_api_only"
-            log(f"⚠️ [#{task_id}] reload فشل - إعادة فتح البروفايل")
-            try:
-                ig_page.wait_for_timeout(2000)
-                ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                ig_page.wait_for_timeout(2200)
-                dismiss_ig_popups(ig_page)
-                ig_page.wait_for_timeout(400)
-                final_state = _check_follow_state_js(ig_page)
-                if final_state == 'following':
-                    return True, "followed_verified_after_reopen"
-                if final_state == 'follow':
-                    inc_stat("tasks_reverted")
-                    return False, "follow_reverted_confirmed"
-                return False, "follow_not_confirmed_after_reopen"
-            except Exception as e2:
-                log(f"⚠️ [#{task_id}] إعادة الفتح فشلت: {type(e2).__name__}")
-                return False, "follow_not_confirmed_reload_failed"
 
         final_state = _check_follow_state_js(ig_page)
-        if final_state == 'following':
-            # ✅ Final API check before saying yes
-            api_final = _ig_api_verify_follow(ig_page, username)
-            if api_final.get("ok") and api_final.get("followed") is False:
-                log(f"🚨 [#{task_id}] UI says following but API says NOT — trusting API")
+        log(f"🔍 [#{task_id}] بعد 15s+reload: {final_state}")
+
+        if final_state == 'follow':
+            log(f"❌ [#{task_id}] REVERTED بعد 15s")
+            inc_stat("tasks_reverted")
+            return False, "follow_reverted_after_15s"
+
+        if final_state != 'following':
+            log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
+            return False, "follow_state_unknown"
+
+        # ═══ STEP G: fresh context (الحكم النهائي القاطع) ═══
+        if browser and ig_cookies:
+            log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
+            fresh_state = _fresh_verify_follow(browser, ig_cookies, username, task_id)
+
+            if fresh_state == 'follow':
+                log(f"❌ [#{task_id}] fresh context: REVERTED")
                 inc_stat("tasks_reverted")
-                return False, "api_says_not_following"
-            return True, "followed_verified_persistent"
+                return False, "follow_reverted_fresh_context"
 
-        log(f"❌ [#{task_id}] لم يستمر ({final_state}) — server reject")
-        inc_stat("tasks_reverted")
+            if fresh_state == 'following':
+                log(f"✅✅ [#{task_id}] fresh context يؤكد المتابعة")
+                return True, "followed_verified_double"
 
-        # Retry once
-        log(f"🔄 [#{task_id}] محاولة ثانية بعد revert")
-        try:
-            btn2 = ig_page.locator(
-                "main header button, header button, "
-                "main header div[role='button'], header div[role='button']"
-            ).filter(
-                has_text=re.compile(r'^(Follow|Follow Back|متابعة|رد المتابعة)$', re.I)
-            ).first
-            if btn2.count() > 0 and btn2.is_visible(timeout=1000):
-                btn2.click(timeout=5000)
-                ig_page.wait_for_timeout(2500)
-                try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-                    ig_page.wait_for_timeout(1500)
-                    dismiss_ig_popups(ig_page)
-                    if _check_follow_state_js(ig_page) == 'following':
-                        return True, "followed_after_reload_retry"
-                except Exception:
-                    pass
-        except Exception:
-            pass
+            log(f"⚠️ [#{task_id}] fresh context غير مؤكد ({fresh_state}) — سنفشل للأمان")
+            return False, "follow_fresh_context_unknown"
 
-        return False, f"follow_reverted_{final_state}"
+        return True, "followed_verified_persistent"
 
     except Exception as exc:
         _ig_diagnose(ig_page, task_id, f"follow_err:{type(exc).__name__}")
@@ -1015,10 +1124,7 @@ def _click_main_post_like(ig_page):
         return False
 
 
-# ═══════════════════════════════════════════════════════════════
-# ✅ FIXED: perform_ig_like with API verification
-# ═══════════════════════════════════════════════════════════════
-def perform_ig_like(ig_page, target, task_id=""):
+def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
     url = extract_ig_target_url(target)
     if not url:
         return False, "invalid_post_url"
@@ -1026,6 +1132,7 @@ def perform_ig_like(ig_page, target, task_id=""):
         url = url + "/"
 
     shortcode = _extract_shortcode_from_url(url)
+    media_id = None
 
     try:
         ig_page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -1042,18 +1149,51 @@ def perform_ig_like(ig_page, target, task_id=""):
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP A: API check first
-        # ═══════════════════════════════════════════════════════════
-        if shortcode:
-            api_initial = _ig_api_verify_like(ig_page, shortcode)
-            if api_initial.get("ok") and api_initial.get("liked") is True:
-                log(f"✅ [#{task_id}] API confirms: already liked")
-                return True, "already_liked_api"
+        # استخراج media_id من الصفحة
+        try:
+            media_id = ig_page.evaluate("""
+                (shortcode) => {
+                    for (const s of document.querySelectorAll('script[type="application/json"]')) {
+                        const text = s.textContent || '';
+                        if (!text.includes(shortcode)) continue;
+                        try {
+                            const data = JSON.parse(text);
+                            function find(obj, depth) {
+                                if (depth > 8 || !obj || typeof obj !== 'object') return null;
+                                if ((obj.code === shortcode || obj.shortcode === shortcode) && obj.pk) {
+                                    return String(obj.pk);
+                                }
+                                if ((obj.code === shortcode || obj.shortcode === shortcode) && obj.id) {
+                                    return String(obj.id);
+                                }
+                                for (const k in obj) {
+                                    const r = find(obj[k], depth + 1);
+                                    if (r) return r;
+                                }
+                                return null;
+                            }
+                            const found = find(data, 0);
+                            if (found) return found;
+                        } catch(e) {}
+                    }
+                    return null;
+                }
+            """, shortcode) if shortcode else None
+            if media_id:
+                log(f"ℹ️ [#{task_id}] media_id={media_id}")
+        except Exception:
+            pass
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP B: UI state check
-        # ═══════════════════════════════════════════════════════════
+        # ═══ STEP A: media/info API ═══
+        if media_id:
+            api_initial = _ig_api_media_info_like(ig_page, media_id)
+            if api_initial.get("ok") and api_initial.get("liked") is True:
+                log(f"✅ [#{task_id}] media/info: already liked")
+                return True, "already_liked_api_media_info"
+            if not api_initial.get("ok"):
+                log(f"⚠️ [#{task_id}] media/info unavailable: {api_initial.get('status', api_initial.get('error', 'unknown'))}")
+
+        # ═══ STEP B: UI state ═══
         state = 'unknown'
         for attempt in range(3):
             state = _get_main_post_like_state(ig_page)
@@ -1069,9 +1209,7 @@ def perform_ig_like(ig_page, target, task_id=""):
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP C: Click Like
-        # ═══════════════════════════════════════════════════════════
+        # ═══ STEP C: Click Like ═══
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
         click_method = "none"
@@ -1103,9 +1241,7 @@ def perform_ig_like(ig_page, target, task_id=""):
 
         log(f"👆 [#{task_id}] click={click_method}")
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP D: Wait for UI confirmation
-        # ═══════════════════════════════════════════════════════════
+        # ═══ STEP D: انتظار UI ═══
         log(f"⏳ [#{task_id}] انتظار التأكيد (poll حتى {LIKE_TIMEOUT}s)")
         deadline = time.time() + LIKE_TIMEOUT
         ui_confirmed = False
@@ -1124,133 +1260,77 @@ def perform_ig_like(ig_page, target, task_id=""):
         if not ui_confirmed:
             return False, "like_not_confirmed"
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP E: API verification
-        # ═══════════════════════════════════════════════════════════
-        if shortcode:
-            log(f"⏳ [#{task_id}] انتظار تحديث API (poll حتى 8s)")
+        # ═══ STEP E: media/info API (الحكم النهائي) ═══
+        if media_id:
+            log(f"⏳ [#{task_id}] انتظار media/info (poll حتى 15s)")
+            api_deadline = time.time() + 15
             api_confirmed = False
-            api_deadline = time.time() + 8
             while time.time() < api_deadline:
-                api_check = _ig_api_verify_like(ig_page, shortcode)
+                api_check = _ig_api_media_info_like(ig_page, media_id)
                 if api_check.get("ok") and api_check.get("liked") is True:
                     api_confirmed = True
-                    log(f"✅✅ [#{task_id}] API confirms like (server truth)")
+                    log(f"✅✅ [#{task_id}] media/info يؤكد الإعجاب")
                     break
-                ig_page.wait_for_timeout(1000)
+                ig_page.wait_for_timeout(1500)
 
             if api_confirmed:
-                # Extra reload to catch regressions
-                if not VERIFY_PERSISTENCE:
-                    return True, "liked_api_confirmed"
-                log(f"🔍 [#{task_id}] reload للتأكيد النهائي...")
-                ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-                try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-                    try:
-                        ig_page.wait_for_selector("article, main section", timeout=6000)
-                    except Exception:
-                        pass
-                    ig_page.wait_for_timeout(800)
-                    dismiss_ig_popups(ig_page)
-                except Exception:
-                    return True, "liked_api_confirmed"
-
-                api_after = _ig_api_verify_like(ig_page, shortcode)
-                if api_after.get("ok") and api_after.get("liked") is True:
-                    return True, "liked_verified_api_and_reload"
-                ui_after = _get_main_post_like_state(ig_page)
-                if ui_after == 'liked':
-                    return True, "liked_verified_ui_after_reload"
-                if ui_after == 'unliked':
+                # انتظار إضافي للكشف عن reversion
+                log(f"⏳ [#{task_id}] انتظار 10s للتحقق من الاستمرارية")
+                ig_page.wait_for_timeout(10000)
+                api_check2 = _ig_api_media_info_like(ig_page, media_id)
+                if api_check2.get("ok") and api_check2.get("liked") is False:
+                    log(f"❌ [#{task_id}] media/info: REVERTED بعد 10s")
                     inc_stat("tasks_reverted")
-                    log(f"❌ [#{task_id}] after reload: UI shows unliked")
-                    return False, "like_reverted_confirmed"
-                log(f"⚠️ [#{task_id}] after reload: unknown state, trusting API")
-                return True, "liked_api_confirmed"
+                    return False, "like_reverted_after_10s"
+                return True, "liked_api_media_info_confirmed"
 
-        # ═══════════════════════════════════════════════════════════
-        # ✅ STEP F: Fall back to reload verification
-        # ═══════════════════════════════════════════════════════════
-        log(f"⚠️ [#{task_id}] API لم يؤكد — التحقق عبر reload")
-        if not VERIFY_PERSISTENCE:
-            return True, "liked_ui_only"
+            log(f"⚠️ [#{task_id}] media/info لم يؤكد خلال 15s")
 
-        log(f"🔍 [#{task_id}] التحقق من الاستمرارية (reload)...")
-        ig_page.wait_for_timeout(PERSISTENCE_WAIT_SEC * 1000)
-        reload_ok = True
+        # ═══ STEP F: انتظار + reload ═══
+        log(f"⏳ [#{task_id}] انتظار 15s ثم reload للتحقق")
+        ig_page.wait_for_timeout(15000)
+
         try:
-            ig_page.reload(wait_until="domcontentloaded", timeout=15000)
+            ig_page.reload(wait_until="domcontentloaded", timeout=20000)
             try:
-                ig_page.wait_for_selector("article, main section", timeout=6000)
+                ig_page.wait_for_load_state("networkidle", timeout=10000)
             except Exception:
                 pass
-            ig_page.wait_for_timeout(800)
+            ig_page.wait_for_timeout(2500)
             dismiss_ig_popups(ig_page)
-        except Exception:
-            reload_ok = False
+        except Exception as exc:
+            log(f"⚠️ [#{task_id}] reload فشل: {exc}")
 
-        if not reload_ok:
-            log(f"⚠️ [#{task_id}] reload فشل - إعادة فتح البوست")
-            try:
-                ig_page.wait_for_timeout(2000)
-                ig_page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                try:
-                    ig_page.wait_for_selector("article, main section", timeout=8000)
-                except Exception:
-                    pass
-                ig_page.wait_for_timeout(1500)
-                dismiss_ig_popups(ig_page)
-                final = _get_main_post_like_state(ig_page)
-                if final == 'liked':
-                    return True, "liked_verified_after_reopen"
-                if final == 'unliked':
-                    inc_stat("tasks_reverted")
-                    return False, "like_reverted_confirmed"
-                return False, "like_not_confirmed_after_reopen"
-            except Exception as e2:
-                log(f"⚠️ [#{task_id}] إعادة الفتح فشلت: {type(e2).__name__}")
-                return False, "like_not_confirmed_reload_failed"
+        final_state = _get_main_post_like_state(ig_page)
+        log(f"🔍 [#{task_id}] بعد 15s+reload: {final_state}")
 
-        final = _get_main_post_like_state(ig_page)
-        if final == 'liked':
-            if shortcode:
-                api_final = _ig_api_verify_like(ig_page, shortcode)
-                if api_final.get("ok") and api_final.get("liked") is False:
-                    log(f"🚨 [#{task_id}] UI says liked but API says NOT — trusting API")
-                    inc_stat("tasks_reverted")
-                    return False, "api_says_not_liked"
-            return True, "liked_verified_persistent"
+        if final_state == 'unliked':
+            log(f"❌ [#{task_id}] REVERTED بعد 15s")
+            inc_stat("tasks_reverted")
+            return False, "like_reverted_after_15s"
 
-        log(f"❌ [#{task_id}] الإعجاب لم يستمر ({final})")
-        inc_stat("tasks_reverted")
+        if final_state != 'liked':
+            log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
+            return False, "like_state_unknown"
 
-        # Retry
-        log(f"🔄 [#{task_id}] محاولة ثانية")
-        try:
-            loc2 = ig_page.locator(
-                "article svg[aria-label='Like'], main svg[aria-label='Like']"
-            ).first
-            if loc2.count() > 0:
-                parent = loc2.locator(
-                    "xpath=ancestor::button[1] | ancestor::*[@role='button'][1]"
-                ).first
-                if parent.count() > 0:
-                    parent.click(timeout=5000)
-                else:
-                    loc2.click(timeout=5000)
-                ig_page.wait_for_timeout(2500)
-                try:
-                    ig_page.reload(wait_until="domcontentloaded", timeout=15000)
-                    ig_page.wait_for_timeout(1500)
-                    if _get_main_post_like_state(ig_page) == 'liked':
-                        return True, "liked_after_reload_retry"
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        # ═══ STEP G: fresh context ═══
+        if browser and ig_cookies:
+            log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
+            fresh_state = _fresh_verify_like(browser, ig_cookies, url, task_id)
 
-        return False, f"like_reverted_{final}"
+            if fresh_state == 'unliked':
+                log(f"❌ [#{task_id}] fresh context: REVERTED")
+                inc_stat("tasks_reverted")
+                return False, "like_reverted_fresh_context"
+
+            if fresh_state == 'liked':
+                log(f"✅✅ [#{task_id}] fresh context يؤكد الإعجاب")
+                return True, "liked_verified_double"
+
+            log(f"⚠️ [#{task_id}] fresh context غير مؤكد ({fresh_state}) — سنفشل للأمان")
+            return False, "like_fresh_context_unknown"
+
+        return True, "liked_verified_persistent"
 
     except Exception as exc:
         _ig_diagnose(ig_page, task_id, f"like_err:{type(exc).__name__}")
@@ -1616,9 +1696,9 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
             ig_ctx.add_cookies(ig_cookies)
             ig_page = ig_ctx.new_page()
             if exec_action == "follow":
-                ig_ok, ig_reason = perform_ig_follow(ig_page, exec_target, task_id="stuck")
+                ig_ok, ig_reason = perform_ig_follow(ig_page, exec_target, task_id="stuck", browser=browser, ig_cookies=ig_cookies)
             elif exec_action == "like":
-                ig_ok, ig_reason = perform_ig_like(ig_page, exec_target, task_id="stuck")
+                ig_ok, ig_reason = perform_ig_like(ig_page, exec_target, task_id="stuck", browser=browser, ig_cookies=ig_cookies)
         except Exception as e:
             log(f"⚠️ خطأ IG للمعلقة: {type(e).__name__}")
             ig_reason = f"error_{type(e).__name__}"
@@ -2000,9 +2080,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         ig_page = ig_ctx.new_page()
 
         if action == "follow":
-            ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
+            ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id, browser=browser, ig_cookies=ig_cookies)
         elif action == "like":
-            ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
+            ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id, browser=browser, ig_cookies=ig_cookies)
     finally:
         _close_temp_ig(ig_ctx, ig_page)
 
