@@ -20,33 +20,34 @@ IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
-LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
+LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "35")))
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
 PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
 
-RETRY_COOLDOWN_SEC = max(60, int(os.getenv("RETRY_COOLDOWN_SEC", "180")))
-SKIP_COOLDOWN_SEC = max(15, int(os.getenv("SKIP_COOLDOWN_SEC", "30")))
-MISSING_ROW_COOLDOWN_SEC = max(30, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "60")))
-RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
-MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "3")))
+RETRY_COOLDOWN_SEC = max(30, int(os.getenv("RETRY_COOLDOWN_SEC", "120")))
+SKIP_COOLDOWN_SEC = max(10, int(os.getenv("SKIP_COOLDOWN_SEC", "20")))
+MISSING_ROW_COOLDOWN_SEC = max(20, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "45")))
+RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "240")))
+MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "2")))
 
-VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "10")))
-FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "15")))
-LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "12")))
+VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "8")))
+FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "12")))
+LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "10")))
 POST_ACTION_WAIT_SEC = max(1, int(os.getenv("POST_ACTION_WAIT_SEC", "3")))
-VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
+RELOAD_RECHECK_WAIT_SEC = max(1, int(os.getenv("RELOAD_RECHECK_WAIT_SEC", "3")))
+VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "3")))
 
 # ============================================================
 # Strict Memory / Recovery Config
 # ============================================================
-MEMORY_MAX_MB = max(180, int(os.getenv("MEMORY_MAX_MB", "320")))
-BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TASKS", "8")))
-BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "180")))
-CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "90")))
-COMPLETED_RETENTION_SEC = max(3600, int(os.getenv("COMPLETED_RETENTION_SEC", "21600")))
-WATCHDOG_STALL_SECONDS = max(60, int(os.getenv("WATCHDOG_STALL_SECONDS", "160")))
+MEMORY_MAX_MB = max(180, int(os.getenv("MEMORY_MAX_MB", "300")))
+BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TASKS", "6")))
+BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "150")))
+CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "75")))
+COMPLETED_RETENTION_SEC = max(3600, int(os.getenv("COMPLETED_RETENTION_SEC", "43200")))
+WATCHDOG_STALL_SECONDS = max(60, int(os.getenv("WATCHDOG_STALL_SECONDS", "140")))
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 
 # ============================================================
@@ -336,7 +337,6 @@ def dismiss_ig_popups(ig_page):
 
 
 def _wait_ig_full_load(ig_page, timeout_ms=30000):
-    ig_page.goto_and_wait = None
     try:
         ig_page.wait_for_load_state("load", timeout=min(timeout_ms, 15000))
     except Exception:
@@ -621,6 +621,19 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "follow_state_unknown"
 
+        ig_page.wait_for_timeout(RELOAD_RECHECK_WAIT_SEC * 1000)
+        recheck_state = _check_follow_state_js(ig_page)
+        log(f"🔍 [#{task_id}] إعادة فحص بعد {RELOAD_RECHECK_WAIT_SEC}s: {recheck_state}")
+
+        if recheck_state == 'follow':
+            log(f"❌ [#{task_id}] REVERTED بعد إعادة الفحص")
+            inc_stat("tasks_reverted")
+            return False, "follow_reverted_after_recheck"
+
+        if recheck_state != 'following':
+            log(f"⚠️ [#{task_id}] حالة غير مؤكدة بعد إعادة الفحص")
+            return False, "follow_recheck_unknown"
+
         return True, "followed_verified_reload"
 
     except Exception as exc:
@@ -809,6 +822,19 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if final_state != 'liked':
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "like_state_unknown"
+
+        ig_page.wait_for_timeout(RELOAD_RECHECK_WAIT_SEC * 1000)
+        recheck_state = _get_main_post_like_state(ig_page)
+        log(f"🔍 [#{task_id}] إعادة فحص بعد {RELOAD_RECHECK_WAIT_SEC}s: {recheck_state}")
+
+        if recheck_state == 'unliked':
+            log(f"❌ [#{task_id}] REVERTED بعد إعادة الفحص")
+            inc_stat("tasks_reverted")
+            return False, "like_reverted_after_recheck"
+
+        if recheck_state != 'liked':
+            log(f"⚠️ [#{task_id}] حالة غير مؤكدة بعد إعادة الفحص")
+            return False, "like_recheck_unknown"
 
         return True, "liked_verified_reload"
 
