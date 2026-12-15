@@ -22,7 +22,7 @@ IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "45")))
-BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "true").strip().lower() in ("1", "true", "yes")
+BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
 PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
@@ -41,11 +41,12 @@ VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "4")))
 # ============================================================
 # Strict Memory / Recovery Config
 # ============================================================
-MEMORY_MAX_MB = max(200, int(os.getenv("MEMORY_MAX_MB", "430")))
-BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TASKS", "15")))
-BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "300")))
-CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "120")))
+MEMORY_MAX_MB = max(180, int(os.getenv("MEMORY_MAX_MB", "320")))
+BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TASKS", "8")))
+BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "180")))
+CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "90")))
 COMPLETED_RETENTION_SEC = max(3600, int(os.getenv("COMPLETED_RETENTION_SEC", "21600")))
+WATCHDOG_STALL_SECONDS = max(60, int(os.getenv("WATCHDOG_STALL_SECONDS", "160")))
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 
 # ============================================================
@@ -66,6 +67,8 @@ stats_lock = threading.RLock()
 worker_lock = threading.Lock()
 worker_started = False
 worker_thread = None
+watchdog_started = False
+last_heartbeat_at = time.time()
 
 recently_attempted = {}
 attempted_reasons = {}
@@ -78,80 +81,14 @@ _state_lock = threading.RLock()
 _FORCE_RELOAD_FLAG = False
 _state_save_failed_logged = False
 
-# ═══════════════════════════════════════════════════════════════
-# ✅ ADDITION #1: Watchdog — يقتل العملية إذا ما فيه نشاط أو ذاكرة زائدة
-# ═══════════════════════════════════════════════════════════════
-_WATCHDOG_LAST_ACTIVITY = time.time()
-_WATCHDOG_LOCK = threading.Lock()
-_WATCHDOG_INTERVAL = 30
-_WATCHDOG_TIMEOUT = max(60, int(os.getenv("WATCHDOG_TIMEOUT", "240")))
-_WATCHDOG_MEMORY_MB = max(200, int(os.getenv("WATCHDOG_MEMORY_MB", "480")))
-_watchdog_started = False
-_watchdog_guard_lock = threading.Lock()
-
-
-def _touch_watchdog():
-    global _WATCHDOG_LAST_ACTIVITY
-    try:
-        with _WATCHDOG_LOCK:
-            _WATCHDOG_LAST_ACTIVITY = time.time()
-    except Exception:
-        pass
-
-
-def _watchdog_loop():
-    while True:
-        try:
-            time.sleep(_WATCHDOG_INTERVAL)
-            with _WATCHDOG_LOCK:
-                last = _WATCHDOG_LAST_ACTIVITY
-            elapsed = time.time() - last
-            mem = 0.0
-            try:
-                mem = get_memory_mb()
-            except Exception:
-                pass
-
-            reason = None
-            if elapsed > _WATCHDOG_TIMEOUT:
-                reason = f"لا نشاط منذ {int(elapsed)}s"
-            elif mem > 0 and mem > _WATCHDOG_MEMORY_MB:
-                reason = f"ذاكرة {mem:.0f}MB > {_WATCHDOG_MEMORY_MB}MB"
-
-            if reason:
-                msg = f"🛑 WATCHDOG: {reason} — إعادة تشغيل قسرية"
-                try:
-                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
-                except Exception:
-                    pass
-                try:
-                    save_state()
-                except Exception:
-                    pass
-                os._exit(1)
-        except Exception:
-            pass
-
-
-def _ensure_watchdog_started():
-    global _watchdog_started
-    try:
-        with _watchdog_guard_lock:
-            if _watchdog_started:
-                return
-            _watchdog_started = True
-        t = threading.Thread(target=_watchdog_loop, name="prsocial-watchdog", daemon=True)
-        t.start()
-    except Exception:
-        pass
-
 
 def log(msg):
+    global last_heartbeat_at
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     print(line, flush=True)
     with stats_lock:
         STATS["last_log"] = str(msg)
-    _touch_watchdog()  # ✅ ADDITION #2: تحديث وقت النشاط
+        last_heartbeat_at = time.time()
 
 
 def set_stat(key, val):
@@ -436,9 +373,14 @@ def _extract_shortcode_from_url(url):
 
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ Instagram API Verification (Server Truth)
+# ✅ NEW: Instagram API Verification (Server Truth)
 # ═══════════════════════════════════════════════════════════════
 def _ig_api_verify_follow(ig_page, username):
+    """
+    ✅ Ask Instagram's API directly: is `username` followed by our session?
+    Returns {"ok": True, "followed": bool, "requested": bool}
+    This is the AUTHORITATIVE source - no UI ambiguity.
+    """
     try:
         result = ig_page.evaluate("""
             async (username) => {
@@ -472,10 +414,16 @@ def _ig_api_verify_follow(ig_page, username):
 
 
 def _ig_api_verify_like(ig_page, shortcode):
+    """
+    ✅ Ask Instagram's API directly: is post `shortcode` liked by our session?
+    Reads the embedded JSON data (__additionalDataLoaded / script data) which
+    Instagram renders server-side.
+    """
     try:
         result = ig_page.evaluate("""
             (shortcode) => {
                 try {
+                    // Method 1: __additionalDataLoaded
                     if (window.__additionalDataLoaded) {
                         const data = window.__additionalDataLoaded;
                         for (const k in data) {
@@ -485,15 +433,19 @@ def _ig_api_verify_like(ig_page, shortcode):
                             }
                         }
                     }
+                    
+                    // Method 2: Look for viewer_has_liked in any script JSON
                     const scripts = document.querySelectorAll('script[type="application/json"]');
                     for (const s of scripts) {
                         const text = s.textContent || '';
                         if (!text.includes('viewer_has_liked')) continue;
                         try {
                             const data = JSON.parse(text);
+                            // Recursive search for viewer_has_liked
                             function search(obj, depth) {
                                 if (depth > 10 || !obj || typeof obj !== 'object') return null;
                                 if ('viewer_has_liked' in obj && typeof obj.viewer_has_liked === 'boolean') {
+                                    // Check if this is for our shortcode
                                     if (obj.code === shortcode || !obj.code) {
                                         return obj.viewer_has_liked;
                                     }
@@ -508,16 +460,21 @@ def _ig_api_verify_like(ig_page, shortcode):
                             if (val !== null) return {ok: true, liked: val === true};
                         } catch(e) {}
                     }
+                    
+                    // Method 3: Check data attribute on the Like/Unlike svg button
+                    // (Instagram renders aria-label from server state)
                     const articles = document.querySelectorAll('article');
                     for (const a of articles) {
                         const r = a.getBoundingClientRect();
                         if (r.width < 200 || r.height < 200) continue;
+                        // Only look at the very first (main) article
                         const unlikes = a.querySelectorAll("svg[aria-label='Unlike'], svg[aria-label='إلغاء الإعجاب']");
                         const likes = a.querySelectorAll("svg[aria-label='Like'], svg[aria-label='إعجاب']");
                         if (unlikes.length > 0) return {ok: true, liked: true, from_dom: true};
                         if (likes.length > 0) return {ok: true, liked: false, from_dom: true};
                         break;
                     }
+                    
                     return {ok: false};
                 } catch(e) {
                     return {ok: false, error: String(e)};
@@ -530,6 +487,7 @@ def _ig_api_verify_like(ig_page, shortcode):
 
 
 def _extract_user_id_from_page(ig_page, username):
+    """استخراج user_id من صفحة البروفايل (embedded JSON)"""
     try:
         return ig_page.evaluate("""
             (username) => {
@@ -551,6 +509,7 @@ def _extract_user_id_from_page(ig_page, username):
                         if (found) return found;
                     } catch(e) {}
                 }
+                // Fallback: meta tags
                 const metas = document.querySelectorAll('meta[property="al:ios:url"], meta[property="al:android:url"]');
                 for (const m of metas) {
                     const url = m.content || '';
@@ -565,6 +524,7 @@ def _extract_user_id_from_page(ig_page, username):
 
 
 def _ig_api_friendship_show(ig_page, user_id):
+    """friendships/show API — أكثر موثوقية من web_profile_info"""
     try:
         return ig_page.evaluate("""
             async (uid) => {
@@ -597,6 +557,7 @@ def _ig_api_friendship_show(ig_page, user_id):
 
 
 def _ig_api_media_info_like(ig_page, media_id):
+    """media/info API — يرجّع has_liked من السيرفر"""
     try:
         return ig_page.evaluate("""
             async (mid) => {
@@ -761,7 +722,14 @@ def _ig_page_health_check(ig_page, task_id):
     return None
 
 
+# ═══════════════════════════════════════════════════════════════
+# ✅ FIXED: _check_follow_state_js — skip stats buttons
+# ═══════════════════════════════════════════════════════════════
 def _check_follow_state_js(ig_page):
+    """
+    FIXED: Skip buttons that contain digits (stats like "500 following").
+    Only real action buttons should be considered.
+    """
     try:
         return ig_page.evaluate(r"""
             () => {
@@ -776,8 +744,12 @@ def _check_follow_state_js(ig_page):
                         const txt = (btn.innerText || '').trim().toLowerCase();
                         const aria = (btn.getAttribute('aria-label') || '').trim().toLowerCase();
                         const c = txt + ' ' + aria;
+                        
+                        // ✅ FIX: Skip stats buttons (contain digits)
                         if (/\d/.test(txt)) continue;
+                        // ✅ Skip long text (descriptions, bios)
                         if (txt.length > 25) continue;
+                        
                         if (c.includes('following') || c.includes('requested')
                             || c.includes('تتابع') || c.includes('تم الطلب')
                             || c.includes('متابَع')) {
@@ -877,10 +849,12 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
+        # استخراج user_id مبكراً
         user_id = _extract_user_id_from_page(ig_page, username)
         if user_id:
             log(f"ℹ️ [#{task_id}] user_id={user_id}")
 
+        # ═══ STEP A: friendships/show API (الأوثق) ═══
         if user_id:
             api_initial = _ig_api_friendship_show(ig_page, user_id)
             if api_initial.get("ok"):
@@ -894,6 +868,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             else:
                 log(f"⚠️ [#{task_id}] friendships/show unavailable: {api_initial.get('status', api_initial.get('error', 'unknown'))}")
 
+        # ═══ STEP B: UI state ═══
         initial = 'unknown'
         for attempt in range(3):
             initial = _check_follow_state_js(ig_page)
@@ -916,6 +891,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
+        # ═══ STEP C: Click Follow ═══
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -945,6 +921,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
 
         log(f"👆 [#{task_id}] click={click_method}")
 
+        # ═══ STEP D: انتظار UI ═══
         log(f"⏳ [#{task_id}] انتظار التأكيد UI (poll حتى {FOLLOW_TIMEOUT}s)")
         deadline = time.time() + FOLLOW_TIMEOUT
         ui_confirmed = False
@@ -963,6 +940,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
         if not ui_confirmed:
             return False, "follow_not_confirmed_ui"
 
+        # ═══ STEP E: friendships/show API (الحكم النهائي) ═══
         if user_id:
             log(f"⏳ [#{task_id}] انتظار friendships/show (poll حتى 20s)")
             api_deadline = time.time() + 20
@@ -986,6 +964,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
                 return False, "follow_requested_pending_after_click"
 
             if api_confirmed:
+                # انتظار إضافي للكشف عن أي reversion
                 log(f"⏳ [#{task_id}] انتظار 10s للتحقق من الاستمرارية")
                 ig_page.wait_for_timeout(10000)
                 api_check2 = _ig_api_friendship_show(ig_page, user_id)
@@ -997,6 +976,8 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
 
             log(f"⚠️ [#{task_id}] friendships/show لم يؤكد خلال 20s")
 
+        # ═══ STEP F: تحقق متعدد الطبقات ═══
+        # انتظار 15s للكشف عن revert
         log(f"⏳ [#{task_id}] انتظار 15s ثم reload للتحقق")
         ig_page.wait_for_timeout(15000)
 
@@ -1024,6 +1005,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "follow_state_unknown"
 
+        # ═══ STEP G: fresh context (الحكم النهائي القاطع) ═══
         if browser and ig_cookies:
             log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
             fresh_state = _fresh_verify_follow(browser, ig_cookies, username, task_id)
@@ -1047,7 +1029,15 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
         return False, f"ig_follow_error:{type(exc).__name__}"
 
 
+# ═══════════════════════════════════════════════════════════════
+# ✅ FIXED: _get_main_post_like_state — stricter scoping
+# ═══════════════════════════════════════════════════════════════
 def _get_main_post_like_state(ig_page):
+    """
+    FIXED: Only look at the MAIN post's Like/Unlike button (first article, action bar).
+    Uses querySelector (first match) instead of querySelectorAll to avoid matching
+    comment-like buttons.
+    """
     try:
         return ig_page.evaluate(r"""
             () => {
@@ -1067,6 +1057,7 @@ def _get_main_post_like_state(ig_page):
                 if (!container) container = document.querySelector('main');
                 if (!container) return 'no_container';
 
+                // ✅ FIX: Use querySelector (first match) - main post like button comes first
                 for (const label of ['Unlike', 'إلغاء الإعجاب', 'إلغاء الاعجاب']) {
                     const el = container.querySelector(`[aria-label="${label}"], svg[aria-label="${label}"]`);
                     if (el) {
@@ -1163,6 +1154,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             _ig_diagnose(ig_page, task_id, health)
             return False, health
 
+        # استخراج media_id من الصفحة
         try:
             media_id = ig_page.evaluate("""
                 (shortcode) => {
@@ -1197,6 +1189,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         except Exception:
             pass
 
+        # ═══ STEP A: media/info API ═══
         if media_id:
             api_initial = _ig_api_media_info_like(ig_page, media_id)
             if api_initial.get("ok") and api_initial.get("liked") is True:
@@ -1205,6 +1198,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             if not api_initial.get("ok"):
                 log(f"⚠️ [#{task_id}] media/info unavailable: {api_initial.get('status', api_initial.get('error', 'unknown'))}")
 
+        # ═══ STEP B: UI state ═══
         state = 'unknown'
         for attempt in range(3):
             state = _get_main_post_like_state(ig_page)
@@ -1220,6 +1214,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
+        # ═══ STEP C: Click Like ═══
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
         click_method = "none"
@@ -1251,6 +1246,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
 
         log(f"👆 [#{task_id}] click={click_method}")
 
+        # ═══ STEP D: انتظار UI ═══
         log(f"⏳ [#{task_id}] انتظار التأكيد (poll حتى {LIKE_TIMEOUT}s)")
         deadline = time.time() + LIKE_TIMEOUT
         ui_confirmed = False
@@ -1269,6 +1265,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if not ui_confirmed:
             return False, "like_not_confirmed"
 
+        # ═══ STEP E: media/info API (الحكم النهائي) ═══
         if media_id:
             log(f"⏳ [#{task_id}] انتظار media/info (poll حتى 15s)")
             api_deadline = time.time() + 15
@@ -1282,6 +1279,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
                 ig_page.wait_for_timeout(1500)
 
             if api_confirmed:
+                # انتظار إضافي للكشف عن reversion
                 log(f"⏳ [#{task_id}] انتظار 10s للتحقق من الاستمرارية")
                 ig_page.wait_for_timeout(10000)
                 api_check2 = _ig_api_media_info_like(ig_page, media_id)
@@ -1293,6 +1291,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
 
             log(f"⚠️ [#{task_id}] media/info لم يؤكد خلال 15s")
 
+        # ═══ STEP F: انتظار + reload ═══
         log(f"⏳ [#{task_id}] انتظار 15s ثم reload للتحقق")
         ig_page.wait_for_timeout(15000)
 
@@ -1319,6 +1318,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "like_state_unknown"
 
+        # ═══ STEP G: fresh context ═══
         if browser and ig_cookies:
             log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
             fresh_state = _fresh_verify_like(browser, ig_cookies, url, task_id)
@@ -2156,7 +2156,7 @@ def launch_browser(playwright_obj):
 
 
 # ============================================================
-# Worker Loop
+# Worker Loop & Watchdog
 # ============================================================
 def worker_loop():
     set_stat("started_at", time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -2529,6 +2529,23 @@ def worker_loop():
                 pass
 
 
+def _watchdog_loop():
+    while True:
+        time.sleep(20)
+        try:
+            with stats_lock:
+                st = STATS.get("status")
+                hb = last_heartbeat_at
+            alive = worker_thread is not None and worker_thread.is_alive()
+            if st == "running" and (not alive or (time.time() - hb > WATCHDOG_STALL_SECONDS)):
+                stalled_for = int(time.time() - hb)
+                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 🛡️ Watchdog: توقف أو تعليق ({stalled_for}s, alive={alive}) - إعادة تشغيل العملية", flush=True)
+                save_state()
+                os._exit(1)
+        except Exception:
+            pass
+
+
 atexit.register(save_state)
 
 
@@ -2539,18 +2556,23 @@ app = Flask(__name__)
 
 
 def start_worker_once():
-    global worker_started, worker_thread
+    global worker_started, worker_thread, watchdog_started
     with worker_lock:
-        if worker_thread is not None and worker_thread.is_alive():
-            return
-        worker_started = True
-        worker_thread = threading.Thread(
-            target=worker_loop,
-            name="prsocial-web-worker",
-            daemon=True,
-        )
-        worker_thread.start()
-        _ensure_watchdog_started()  # ✅ ADDITION #3: بدء المراقب
+        if worker_thread is None or not worker_thread.is_alive():
+            worker_started = True
+            worker_thread = threading.Thread(
+                target=worker_loop,
+                name="prsocial-web-worker",
+                daemon=True,
+            )
+            worker_thread.start()
+        if not watchdog_started:
+            watchdog_started = True
+            threading.Thread(
+                target=_watchdog_loop,
+                name="prsocial-watchdog",
+                daemon=True,
+            ).start()
 
 
 @app.before_request
