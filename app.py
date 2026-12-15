@@ -79,12 +79,13 @@ _FORCE_RELOAD_FLAG = False
 _state_save_failed_logged = False
 
 # ═══════════════════════════════════════════════════════════════
-# ✅ Watchdog — يقتل العملية إذا ما فيه نشاط
+# ✅ ADDITION #1: Watchdog — يقتل العملية إذا ما فيه نشاط أو ذاكرة زائدة
 # ═══════════════════════════════════════════════════════════════
 _WATCHDOG_LAST_ACTIVITY = time.time()
 _WATCHDOG_LOCK = threading.Lock()
 _WATCHDOG_INTERVAL = 30
-_WATCHDOG_TIMEOUT = 240  # 4 دقائق
+_WATCHDOG_TIMEOUT = max(60, int(os.getenv("WATCHDOG_TIMEOUT", "240")))
+_WATCHDOG_MEMORY_MB = max(200, int(os.getenv("WATCHDOG_MEMORY_MB", "480")))
 _watchdog_started = False
 _watchdog_guard_lock = threading.Lock()
 
@@ -105,9 +106,24 @@ def _watchdog_loop():
             with _WATCHDOG_LOCK:
                 last = _WATCHDOG_LAST_ACTIVITY
             elapsed = time.time() - last
+            mem = 0.0
+            try:
+                mem = get_memory_mb()
+            except Exception:
+                pass
+
+            reason = None
             if elapsed > _WATCHDOG_TIMEOUT:
-                msg = f"🛑 WATCHDOG: لا نشاط منذ {int(elapsed)}s — إعادة تشغيل قسرية"
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+                reason = f"لا نشاط منذ {int(elapsed)}s"
+            elif mem > 0 and mem > _WATCHDOG_MEMORY_MB:
+                reason = f"ذاكرة {mem:.0f}MB > {_WATCHDOG_MEMORY_MB}MB"
+
+            if reason:
+                msg = f"🛑 WATCHDOG: {reason} — إعادة تشغيل قسرية"
+                try:
+                    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+                except Exception:
+                    pass
                 try:
                     save_state()
                 except Exception:
@@ -130,24 +146,12 @@ def _ensure_watchdog_started():
         pass
 
 
-def _browser_alive(browser):
-    """فحص هل البراوزر ما زال حي"""
-    try:
-        if browser is None:
-            return False
-        if hasattr(browser, "is_connected"):
-            return bool(browser.is_connected())
-        return True
-    except Exception:
-        return False
-
-
 def log(msg):
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     print(line, flush=True)
     with stats_lock:
         STATS["last_log"] = str(msg)
-    _touch_watchdog()
+    _touch_watchdog()  # ✅ ADDITION #2: تحديث وقت النشاط
 
 
 def set_stat(key, val):
@@ -623,6 +627,81 @@ def _ig_api_media_info_like(ig_page, media_id):
         return {"ok": False, "error": str(e)}
 
 
+def _fresh_verify_follow(browser, ig_cookies, username, task_id):
+    """فتح سياق متصفح جديد كلياً للتحقق النهائي من المتابعة"""
+    ctx = None
+    page = None
+    try:
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(ctx)
+        ctx.add_cookies(ig_cookies)
+        page = ctx.new_page()
+
+        url = f"https://www.instagram.com/{username}/"
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        dismiss_ig_popups(page)
+        page.wait_for_timeout(500)
+
+        state = _check_follow_state_js(page)
+        log(f"🔍 [#{task_id}] fresh context: {state}")
+        return state
+    except Exception as e:
+        log(f"⚠️ [#{task_id}] fresh context error: {type(e).__name__}")
+        return "unknown"
+    finally:
+        _close_temp_ig(ctx, page)
+
+
+def _fresh_verify_like(browser, ig_cookies, url, task_id):
+    """فتح سياق جديد كلياً للتحقق النهائي من الإعجاب"""
+    ctx = None
+    page = None
+    try:
+        ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(ctx)
+        ctx.add_cookies(ig_cookies)
+        page = ctx.new_page()
+
+        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        dismiss_ig_popups(page)
+        page.wait_for_timeout(500)
+
+        state = _get_main_post_like_state(page)
+        log(f"🔍 [#{task_id}] fresh context: {state}")
+        return state
+    except Exception as e:
+        log(f"⚠️ [#{task_id}] fresh context error: {type(e).__name__}")
+        return "unknown"
+    finally:
+        _close_temp_ig(ctx, page)
+
+
 # ============================================================
 # Instagram
 # ============================================================
@@ -945,6 +1024,22 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "follow_state_unknown"
 
+        if browser and ig_cookies:
+            log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
+            fresh_state = _fresh_verify_follow(browser, ig_cookies, username, task_id)
+
+            if fresh_state == 'follow':
+                log(f"❌ [#{task_id}] fresh context: REVERTED")
+                inc_stat("tasks_reverted")
+                return False, "follow_reverted_fresh_context"
+
+            if fresh_state == 'following':
+                log(f"✅✅ [#{task_id}] fresh context يؤكد المتابعة")
+                return True, "followed_verified_double"
+
+            log(f"⚠️ [#{task_id}] fresh context غير مؤكد ({fresh_state}) — سنفشل للأمان")
+            return False, "follow_fresh_context_unknown"
+
         return True, "followed_verified_persistent"
 
     except Exception as exc:
@@ -1223,6 +1318,22 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if final_state != 'liked':
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "like_state_unknown"
+
+        if browser and ig_cookies:
+            log(f"🔍 [#{task_id}] fresh context للتحقق النهائي")
+            fresh_state = _fresh_verify_like(browser, ig_cookies, url, task_id)
+
+            if fresh_state == 'unliked':
+                log(f"❌ [#{task_id}] fresh context: REVERTED")
+                inc_stat("tasks_reverted")
+                return False, "like_reverted_fresh_context"
+
+            if fresh_state == 'liked':
+                log(f"✅✅ [#{task_id}] fresh context يؤكد الإعجاب")
+                return True, "liked_verified_double"
+
+            log(f"⚠️ [#{task_id}] fresh context غير مؤكد ({fresh_state}) — سنفشل للأمان")
+            return False, "like_fresh_context_unknown"
 
         return True, "liked_verified_persistent"
 
@@ -1747,27 +1858,14 @@ def _extract_like_url(pr_page):
 
 
 def _close_temp_ig(ig_ctx, ig_page):
-    # تجاوز الإغلاق إذا البراوزر ميت (يمنع التعليق)
     try:
         if ig_page and not ig_page.is_closed():
-            b = None
-            try:
-                b = ig_page.context.browser
-            except Exception:
-                pass
-            if b is None or _browser_alive(b):
-                ig_page.close()
+            ig_page.close()
     except Exception:
         pass
     try:
         if ig_ctx:
-            b = None
-            try:
-                b = ig_ctx.browser
-            except Exception:
-                pass
-            if b is None or _browser_alive(b):
-                ig_ctx.close()
+            ig_ctx.close()
     except Exception:
         pass
 
@@ -2452,7 +2550,7 @@ def start_worker_once():
             daemon=True,
         )
         worker_thread.start()
-        _ensure_watchdog_started()
+        _ensure_watchdog_started()  # ✅ ADDITION #3: بدء المراقب
 
 
 @app.before_request
