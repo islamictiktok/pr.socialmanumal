@@ -36,12 +36,12 @@ PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
 RETRY_COOLDOWN_SEC = max(30, int(os.getenv("RETRY_COOLDOWN_SEC", "120")))
 SKIP_COOLDOWN_SEC = max(10, int(os.getenv("SKIP_COOLDOWN_SEC", "20")))
 MISSING_ROW_COOLDOWN_SEC = max(20, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "45")))
-RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
+RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "240")))
 MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "2")))
 
 VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "8")))
-FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "14")))
-LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "12")))
+FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "12")))
+LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "10")))
 
 POST_ACTION_WAIT_SEC = max(1, int(os.getenv("POST_ACTION_WAIT_SEC", "12")))
 POST_ACTION_WAIT_MIN_SEC = max(2, int(os.getenv("POST_ACTION_WAIT_MIN_SEC", str(max(8, POST_ACTION_WAIT_SEC - 3)))))
@@ -358,7 +358,7 @@ def parse_cookies(raw_json, default_domain):
 
 
 # ============================================================
-# Routing & Stealth Helpers
+# Routing & Page Load Helpers
 # ============================================================
 def apply_optional_routing(context):
     if not BLOCK_HEAVY_MEDIA:
@@ -375,37 +375,6 @@ def apply_optional_routing(context):
         context.route("**/*", _route_handler)
     except Exception:
         pass
-
-
-def apply_light_stealth(context):
-    try:
-        context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = window.chrome || { runtime: {} };
-        """)
-    except Exception:
-        pass
-
-
-def new_ig_context(browser, ig_cookies):
-    viewports = [
-        {"width": 1280, "height": 800},
-        {"width": 1366, "height": 768},
-        {"width": 1440, "height": 900},
-    ]
-    ctx = browser.new_context(
-        viewport=random.choice(viewports),
-        locale="en-US",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-    )
-    apply_light_stealth(ctx)
-    apply_optional_routing(ctx)
-    ctx.add_cookies(ig_cookies)
-    return ctx
 
 
 def dismiss_ig_popups(ig_page):
@@ -651,7 +620,6 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
-        # وقفة بشرية بسيطة قبل النقر
         ig_page.wait_for_timeout(random.randint(900, 2400))
 
         log(f"👆 [#{task_id}] النقر على Follow")
@@ -689,7 +657,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             if _check_follow_state_js(ig_page) == 'following':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(450)
+            ig_page.wait_for_timeout(400)
 
         if not ui_confirmed:
             return False, "follow_not_confirmed_ui"
@@ -895,7 +863,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             if _get_main_post_like_state(ig_page) == 'liked':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(450)
+            ig_page.wait_for_timeout(400)
 
         if not ui_confirmed:
             return False, "like_not_confirmed"
@@ -1289,7 +1257,17 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
         ig_ctx = None
         ig_page = None
         try:
-            ig_ctx = new_ig_context(browser, ig_cookies)
+            ig_ctx = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                locale="en-US",
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
+            apply_optional_routing(ig_ctx)
+            ig_ctx.add_cookies(ig_cookies)
             ig_page = ig_ctx.new_page()
             if exec_action == "follow":
                 ig_ok, ig_reason = perform_ig_follow(ig_page, exec_target, task_id="stuck")
@@ -1664,7 +1642,17 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     reason = "unknown"
 
     try:
-        ig_ctx = new_ig_context(browser, ig_cookies)
+        ig_ctx = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            locale="en-US",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        )
+        apply_optional_routing(ig_ctx)
+        ig_ctx.add_cookies(ig_cookies)
         ig_page = ig_ctx.new_page()
 
         if action == "follow":
@@ -1781,7 +1769,6 @@ def worker_loop():
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
-                apply_light_stealth(ctx)
                 ctx.add_cookies(pr_cookies)
                 pr_page = ctx.new_page()
 
@@ -1789,7 +1776,16 @@ def worker_loop():
                 ig_ctx_check = None
                 ig_page_check = None
                 try:
-                    ig_ctx_check = new_ig_context(browser, ig_cookies)
+                    ig_ctx_check = browser.new_context(
+                        viewport={"width": 1024, "height": 720},
+                        locale="en-US",
+                        user_agent=(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/131.0.0.0 Safari/537.36"
+                        ),
+                    )
+                    ig_ctx_check.add_cookies(ig_cookies)
                     ig_page_check = ig_ctx_check.new_page()
                     if not verify_ig_session(ig_page_check):
                         set_stat("status", "ig_session_invalid")
@@ -2069,7 +2065,7 @@ def worker_loop():
                         break
 
                     s = get_stats()
-                    log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} آخر_ساعة={s['hourly_completed']}/{MAX_TASKS_PER_HOUR} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
+                    log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} آخر_ساعة={s['hourly_completed']}/{MAX_TASKS_PER_HOUR} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} تحقق_بعد_فشل={s['tasks_verified_after_fail']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
 
                     if not force_reload and not page_has_break_message(pr_page):
                         fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
