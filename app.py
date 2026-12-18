@@ -3,6 +3,7 @@ import os
 import re
 import gc
 import atexit
+import random
 import threading
 import time
 
@@ -20,7 +21,13 @@ IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
+MAX_TASKS_PER_HOUR = max(1, int(os.getenv("MAX_TASKS_PER_HOUR", "15")))
+HOURLY_CAP_SLEEP_SEC = max(30, int(os.getenv("HOURLY_CAP_SLEEP_SEC", "180")))
+
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "120")))
+LOOP_IDLE_MIN_SEC = max(15, int(os.getenv("LOOP_IDLE_MIN_SEC", str(max(60, LOOP_IDLE_SECONDS - 30)))))
+LOOP_IDLE_MAX_SEC = max(LOOP_IDLE_MIN_SEC, int(os.getenv("LOOP_IDLE_MAX_SEC", str(LOOP_IDLE_SECONDS + 90))))
+
 BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in ("1", "true", "yes")
 
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
@@ -29,15 +36,24 @@ PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
 RETRY_COOLDOWN_SEC = max(30, int(os.getenv("RETRY_COOLDOWN_SEC", "120")))
 SKIP_COOLDOWN_SEC = max(10, int(os.getenv("SKIP_COOLDOWN_SEC", "20")))
 MISSING_ROW_COOLDOWN_SEC = max(20, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "45")))
-RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "240")))
+RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
 MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "2")))
 
 VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "8")))
-FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "12")))
-LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "10")))
+FOLLOW_TIMEOUT = max(8, int(os.getenv("FOLLOW_TIMEOUT", "14")))
+LIKE_TIMEOUT = max(6, int(os.getenv("LIKE_TIMEOUT", "12")))
+
 POST_ACTION_WAIT_SEC = max(1, int(os.getenv("POST_ACTION_WAIT_SEC", "12")))
+POST_ACTION_WAIT_MIN_SEC = max(2, int(os.getenv("POST_ACTION_WAIT_MIN_SEC", str(max(8, POST_ACTION_WAIT_SEC - 3)))))
+POST_ACTION_WAIT_MAX_SEC = max(POST_ACTION_WAIT_MIN_SEC, int(os.getenv("POST_ACTION_WAIT_MAX_SEC", str(POST_ACTION_WAIT_SEC + 10))))
+
 RELOAD_RECHECK_WAIT_SEC = max(1, int(os.getenv("RELOAD_RECHECK_WAIT_SEC", "8")))
+RELOAD_RECHECK_WAIT_MIN_SEC = max(2, int(os.getenv("RELOAD_RECHECK_WAIT_MIN_SEC", str(max(5, RELOAD_RECHECK_WAIT_SEC - 2)))))
+RELOAD_RECHECK_WAIT_MAX_SEC = max(RELOAD_RECHECK_WAIT_MIN_SEC, int(os.getenv("RELOAD_RECHECK_WAIT_MAX_SEC", str(RELOAD_RECHECK_WAIT_SEC + 7))))
+
 VERIFY_RESPONSE_WAIT = max(2, int(os.getenv("VERIFY_RESPONSE_WAIT", "10")))
+VERIFY_RESPONSE_WAIT_MIN_SEC = max(3, int(os.getenv("VERIFY_RESPONSE_WAIT_MIN_SEC", str(max(6, VERIFY_RESPONSE_WAIT - 3)))))
+VERIFY_RESPONSE_WAIT_MAX_SEC = max(VERIFY_RESPONSE_WAIT_MIN_SEC, int(os.getenv("VERIFY_RESPONSE_WAIT_MAX_SEC", str(VERIFY_RESPONSE_WAIT + 8))))
 
 # ============================================================
 # Strict Memory / Recovery Config
@@ -47,7 +63,7 @@ BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TA
 BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "300")))
 CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "75")))
 COMPLETED_RETENTION_SEC = max(3600, int(os.getenv("COMPLETED_RETENTION_SEC", "43200")))
-WATCHDOG_STALL_SECONDS = max(60, int(os.getenv("WATCHDOG_STALL_SECONDS", "140")))
+WATCHDOG_STALL_SECONDS = max(60, int(os.getenv("WATCHDOG_STALL_SECONDS", "180")))
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 
 # ============================================================
@@ -59,6 +75,7 @@ STATS = {
     "tasks_no_verify_button": 0, "tasks_stuck_resolved": 0,
     "tasks_verified_after_fail": 0, "tasks_url_mismatch": 0,
     "tasks_no_url": 0, "tasks_reverted": 0,
+    "hourly_completed": 0, "max_tasks_per_hour": MAX_TASKS_PER_HOUR,
     "last_log": "Initializing...", "started_at": None,
     "today_sum": 0, "today_tasks": 0, "uncredited_warning": 0,
     "unsupported_tasks": {},
@@ -77,10 +94,45 @@ missing_rows = {}
 task_attempts = {}
 completed_task_ids = set()
 completed_task_times = {}
+hourly_completion_timestamps = []
 
 _state_lock = threading.RLock()
 _FORCE_RELOAD_FLAG = False
 _state_save_failed_logged = False
+
+
+def jitter_sec(min_sec, max_sec):
+    if max_sec <= min_sec:
+        return float(min_sec)
+    return round(random.uniform(float(min_sec), float(max_sec)), 2)
+
+
+def _prune_hourly_locked(now=None):
+    if now is None:
+        now = time.time()
+    cutoff = now - 3600.0
+    hourly_completion_timestamps[:] = [t for t in hourly_completion_timestamps if isinstance(t, (int, float)) and t >= cutoff]
+    with stats_lock:
+        STATS["hourly_completed"] = len(hourly_completion_timestamps)
+
+
+def record_hourly_completion():
+    with _state_lock:
+        now = time.time()
+        hourly_completion_timestamps.append(now)
+        _prune_hourly_locked(now)
+
+
+def hourly_cap_reached():
+    with _state_lock:
+        now = time.time()
+        _prune_hourly_locked(now)
+        count = len(hourly_completion_timestamps)
+        if count >= MAX_TASKS_PER_HOUR:
+            oldest = hourly_completion_timestamps[0]
+            wait_sec = max(15, int((oldest + 3600.0) - now) + 5)
+            return True, count, wait_sec
+        return False, count, 0
 
 
 def log(msg):
@@ -103,6 +155,8 @@ def inc_stat(key, amount=1):
 
 
 def get_stats():
+    with _state_lock:
+        _prune_hourly_locked()
     with stats_lock:
         return dict(STATS)
 
@@ -140,6 +194,7 @@ def _consume_force_reload():
 def _prune_state_locked(now=None):
     if now is None:
         now = time.time()
+    _prune_hourly_locked(now)
     for d in (recently_attempted, missing_rows):
         for k, ts in list(d.items()):
             if not isinstance(ts, (int, float)) or now - ts > 3600:
@@ -168,6 +223,7 @@ def save_state():
                 "missing_rows": [[k, v] for k, v in missing_rows.items()],
                 "task_attempts": [[k, v] for k, v in task_attempts.items() if k in recently_attempted],
                 "attempted_reasons": [[k, v] for k, v in attempted_reasons.items() if k in recently_attempted],
+                "hourly_completions": list(hourly_completion_timestamps),
             }
             tmp = STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -197,6 +253,7 @@ def load_state():
             missing_rows.clear()
             task_attempts.clear()
             attempted_reasons.clear()
+            hourly_completion_timestamps.clear()
             now = time.time()
             for pair in data.get("completed", []):
                 if isinstance(pair, list) and len(pair) == 2:
@@ -223,9 +280,12 @@ def load_state():
                     k, v = pair
                     if k in recently_attempted:
                         attempted_reasons[k] = str(v)
+            for ts in data.get("hourly_completions", []):
+                if isinstance(ts, (int, float)) and now - ts <= 3600:
+                    hourly_completion_timestamps.append(float(ts))
             _prune_state_locked(now)
             completed_task_ids.update(completed_task_times.keys())
-        log(f"♻️ تم استرجاع حالة سابقة: مكتمل={len(completed_task_ids)} محاولات={len(recently_attempted)}")
+        log(f"♻️ تم استرجاع حالة سابقة: مكتمل={len(completed_task_ids)} محاولات={len(recently_attempted)} آخر_ساعة={len(hourly_completion_timestamps)}")
         return True
     except Exception as exc:
         log(f"⚠️ خطأ أثناء استرجاع الحالة: {type(exc).__name__}")
@@ -298,7 +358,7 @@ def parse_cookies(raw_json, default_domain):
 
 
 # ============================================================
-# Routing & Page Load Helpers
+# Routing & Stealth Helpers
 # ============================================================
 def apply_optional_routing(context):
     if not BLOCK_HEAVY_MEDIA:
@@ -317,6 +377,37 @@ def apply_optional_routing(context):
         pass
 
 
+def apply_light_stealth(context):
+    try:
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            window.chrome = window.chrome || { runtime: {} };
+        """)
+    except Exception:
+        pass
+
+
+def new_ig_context(browser, ig_cookies):
+    viewports = [
+        {"width": 1280, "height": 800},
+        {"width": 1366, "height": 768},
+        {"width": 1440, "height": 900},
+    ]
+    ctx = browser.new_context(
+        viewport=random.choice(viewports),
+        locale="en-US",
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+    )
+    apply_light_stealth(ctx)
+    apply_optional_routing(ctx)
+    ctx.add_cookies(ig_cookies)
+    return ctx
+
+
 def dismiss_ig_popups(ig_page):
     for sel in [
         "button:has-text('Allow all cookies')",
@@ -331,7 +422,7 @@ def dismiss_ig_popups(ig_page):
             loc = ig_page.locator(sel).first
             if loc.count() > 0 and loc.is_visible(timeout=500):
                 loc.click(timeout=1500)
-                ig_page.wait_for_timeout(200)
+                ig_page.wait_for_timeout(random.randint(200, 500))
         except Exception:
             pass
 
@@ -345,9 +436,9 @@ def _wait_ig_full_load(ig_page, timeout_ms=30000):
         ig_page.wait_for_load_state("domcontentloaded", timeout=min(timeout_ms, 10000))
     except Exception:
         pass
-    ig_page.wait_for_timeout(1200)
+    ig_page.wait_for_timeout(random.randint(1000, 2200))
     dismiss_ig_popups(ig_page)
-    ig_page.wait_for_timeout(400)
+    ig_page.wait_for_timeout(random.randint(400, 900))
 
 
 # ============================================================
@@ -429,7 +520,7 @@ def _ig_page_health_check(ig_page, task_id):
         body = (ig_page.locator("body").inner_text(timeout=1200) or "").lower()
         if "sorry, this page isn" in body or "isn't available" in body:
             return "profile_not_available"
-        if "try again later" in body or "suspicious" in body:
+        if "try again later" in body or "suspicious" in body or "automated behavior" in body:
             return "ig_rate_limited"
         if "captcha" in body or "verify you" in body:
             return "ig_captcha"
@@ -560,6 +651,9 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
+        # وقفة بشرية بسيطة قبل النقر
+        ig_page.wait_for_timeout(random.randint(900, 2400))
+
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
         click_method = "none"
@@ -595,13 +689,14 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             if _check_follow_state_js(ig_page) == 'following':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(450)
 
         if not ui_confirmed:
             return False, "follow_not_confirmed_ui"
 
-        log(f"⏳ [#{task_id}] انتظار {POST_ACTION_WAIT_SEC}s ثم reload للتحقق")
-        ig_page.wait_for_timeout(POST_ACTION_WAIT_SEC * 1000)
+        post_wait = jitter_sec(POST_ACTION_WAIT_MIN_SEC, POST_ACTION_WAIT_MAX_SEC)
+        log(f"⏳ [#{task_id}] انتظار {post_wait}s ثم reload للتحقق")
+        ig_page.wait_for_timeout(int(post_wait * 1000))
 
         try:
             ig_page.reload(wait_until="load", timeout=25000)
@@ -610,7 +705,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             log(f"⚠️ [#{task_id}] reload فشل: {exc}")
 
         final_state = _check_follow_state_js(ig_page)
-        log(f"🔍 [#{task_id}] بعد {POST_ACTION_WAIT_SEC}s+reload: {final_state}")
+        log(f"🔍 [#{task_id}] بعد {post_wait}s+reload: {final_state}")
 
         if final_state == 'follow':
             log(f"❌ [#{task_id}] REVERTED بعد reload")
@@ -621,9 +716,10 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "follow_state_unknown"
 
-        ig_page.wait_for_timeout(RELOAD_RECHECK_WAIT_SEC * 1000)
+        recheck_wait = jitter_sec(RELOAD_RECHECK_WAIT_MIN_SEC, RELOAD_RECHECK_WAIT_MAX_SEC)
+        ig_page.wait_for_timeout(int(recheck_wait * 1000))
         recheck_state = _check_follow_state_js(ig_page)
-        log(f"🔍 [#{task_id}] إعادة فحص بعد {RELOAD_RECHECK_WAIT_SEC}s: {recheck_state}")
+        log(f"🔍 [#{task_id}] إعادة فحص بعد {recheck_wait}s: {recheck_state}")
 
         if recheck_state == 'follow':
             log(f"❌ [#{task_id}] REVERTED بعد إعادة الفحص")
@@ -760,6 +856,8 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
+        ig_page.wait_for_timeout(random.randint(900, 2200))
+
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
         click_method = "none"
@@ -797,13 +895,14 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             if _get_main_post_like_state(ig_page) == 'liked':
                 ui_confirmed = True
                 break
-            ig_page.wait_for_timeout(400)
+            ig_page.wait_for_timeout(450)
 
         if not ui_confirmed:
             return False, "like_not_confirmed"
 
-        log(f"⏳ [#{task_id}] انتظار {POST_ACTION_WAIT_SEC}s ثم reload للتحقق")
-        ig_page.wait_for_timeout(POST_ACTION_WAIT_SEC * 1000)
+        post_wait = jitter_sec(POST_ACTION_WAIT_MIN_SEC, POST_ACTION_WAIT_MAX_SEC)
+        log(f"⏳ [#{task_id}] انتظار {post_wait}s ثم reload للتحقق")
+        ig_page.wait_for_timeout(int(post_wait * 1000))
 
         try:
             ig_page.reload(wait_until="load", timeout=25000)
@@ -812,7 +911,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             log(f"⚠️ [#{task_id}] reload فشل: {exc}")
 
         final_state = _get_main_post_like_state(ig_page)
-        log(f"🔍 [#{task_id}] بعد {POST_ACTION_WAIT_SEC}s+reload: {final_state}")
+        log(f"🔍 [#{task_id}] بعد {post_wait}s+reload: {final_state}")
 
         if final_state == 'unliked':
             log(f"❌ [#{task_id}] REVERTED بعد reload")
@@ -823,9 +922,10 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             log(f"⚠️ [#{task_id}] حالة غير معروفة بعد reload")
             return False, "like_state_unknown"
 
-        ig_page.wait_for_timeout(RELOAD_RECHECK_WAIT_SEC * 1000)
+        recheck_wait = jitter_sec(RELOAD_RECHECK_WAIT_MIN_SEC, RELOAD_RECHECK_WAIT_MAX_SEC)
+        ig_page.wait_for_timeout(int(recheck_wait * 1000))
         recheck_state = _get_main_post_like_state(ig_page)
-        log(f"🔍 [#{task_id}] إعادة فحص بعد {RELOAD_RECHECK_WAIT_SEC}s: {recheck_state}")
+        log(f"🔍 [#{task_id}] إعادة فحص بعد {recheck_wait}s: {recheck_state}")
 
         if recheck_state == 'unliked':
             log(f"❌ [#{task_id}] REVERTED بعد إعادة الفحص")
@@ -1189,17 +1289,7 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
         ig_ctx = None
         ig_page = None
         try:
-            ig_ctx = browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                locale="en-US",
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                ),
-            )
-            apply_optional_routing(ig_ctx)
-            ig_ctx.add_cookies(ig_cookies)
+            ig_ctx = new_ig_context(browser, ig_cookies)
             ig_page = ig_ctx.new_page()
             if exec_action == "follow":
                 ig_ok, ig_reason = perform_ig_follow(ig_page, exec_target, task_id="stuck")
@@ -1226,11 +1316,13 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
             pr_page.wait_for_timeout(500)
 
         if verified:
-            log("⏳ انتظار استجابة PR.SOCIAL بعد التحقق...")
-            check_deadline = time.time() + max(VERIFY_RESPONSE_WAIT, 8)
+            wait_sec = jitter_sec(VERIFY_RESPONSE_WAIT_MIN_SEC, VERIFY_RESPONSE_WAIT_MAX_SEC)
+            log(f"⏳ انتظار استجابة PR.SOCIAL بعد التحقق ({wait_sec}s)...")
+            check_deadline = time.time() + max(wait_sec, 8)
             while time.time() < check_deadline:
                 if not _task_is_stuck_initial(pr_page):
                     inc_stat("tasks_stuck_resolved")
+                    record_hourly_completion()
                     log("✅✅ حُلّت: IG مؤكد + تحقق")
                     _request_force_reload()
                     return True
@@ -1497,7 +1589,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             try:
                 if row_btn.is_visible(timeout=800):
                     row_btn.click(timeout=4000)
-                    pr_page.wait_for_timeout(400)
+                    pr_page.wait_for_timeout(random.randint(300, 700))
             except Exception:
                 pass
 
@@ -1572,17 +1664,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     reason = "unknown"
 
     try:
-        ig_ctx = browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        apply_optional_routing(ig_ctx)
-        ig_ctx.add_cookies(ig_cookies)
+        ig_ctx = new_ig_context(browser, ig_cookies)
         ig_page = ig_ctx.new_page()
 
         if action == "follow":
@@ -1595,7 +1677,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
     if not ok:
-        if reason in ("url_mismatch", "ig_challenge", "ig_captcha", "ig_suspended"):
+        if reason in ("url_mismatch", "ig_challenge", "ig_captcha", "ig_suspended", "ig_rate_limited"):
             log(f"🚫 خطأ حرج ({reason}) - إلغاء")
             _cancel_task(pr_page, task_id)
             attempted_reasons[task_id] = "mismatch"
@@ -1620,8 +1702,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
         pr_page.wait_for_timeout(400)
 
     if checked:
-        log(f"🔘 تحقق #{task_id}")
-        pr_page.wait_for_timeout(VERIFY_RESPONSE_WAIT * 1000)
+        wait_sec = jitter_sec(VERIFY_RESPONSE_WAIT_MIN_SEC, VERIFY_RESPONSE_WAIT_MAX_SEC)
+        log(f"🔘 تحقق #{task_id} (انتظار {wait_sec}s)")
+        pr_page.wait_for_timeout(int(wait_sec * 1000))
     else:
         log(f"⚠️ زر التحقق لم يُضغط")
 
@@ -1634,6 +1717,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
     if checked:
         mark_completed(task_id)
+        record_hourly_completion()
         return True
 
     return False
@@ -1674,6 +1758,14 @@ def worker_loop():
     last_cleanup_time = time.time()
 
     while True:
+        capped, h_count, h_wait = hourly_cap_reached()
+        if capped:
+            set_stat("status", "hourly_cap_wait")
+            sleep_for = min(HOURLY_CAP_SLEEP_SEC, h_wait)
+            log(f"⏸️ وصلنا حد الساعة ({h_count}/{MAX_TASKS_PER_HOUR}) — انتظار {sleep_for}s")
+            time.sleep(sleep_for)
+            continue
+
         browser = None
         restart_browser_reason = None
         try:
@@ -1689,6 +1781,7 @@ def worker_loop():
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
+                apply_light_stealth(ctx)
                 ctx.add_cookies(pr_cookies)
                 pr_page = ctx.new_page()
 
@@ -1696,23 +1789,14 @@ def worker_loop():
                 ig_ctx_check = None
                 ig_page_check = None
                 try:
-                    ig_ctx_check = browser.new_context(
-                        viewport={"width": 1024, "height": 720},
-                        locale="en-US",
-                        user_agent=(
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) "
-                            "Chrome/131.0.0.0 Safari/537.36"
-                        ),
-                    )
-                    ig_ctx_check.add_cookies(ig_cookies)
+                    ig_ctx_check = new_ig_context(browser, ig_cookies)
                     ig_page_check = ig_ctx_check.new_page()
                     if not verify_ig_session(ig_page_check):
                         set_stat("status", "ig_session_invalid")
                         _close_temp_ig(ig_ctx_check, ig_page_check)
                         browser.close()
                         browser = None
-                        time.sleep(LOOP_IDLE_SECONDS)
+                        time.sleep(jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC))
                         continue
                 finally:
                     _close_temp_ig(ig_ctx_check, ig_page_check)
@@ -1722,7 +1806,7 @@ def worker_loop():
                     set_stat("status", "pr_session_invalid")
                     browser.close()
                     browser = None
-                    time.sleep(LOOP_IDLE_SECONDS)
+                    time.sleep(jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC))
                     continue
 
                 set_stat("status", "running")
@@ -1739,6 +1823,12 @@ def worker_loop():
                 browser_started_at = time.time()
 
                 while True:
+                    capped, h_count, h_wait = hourly_cap_reached()
+                    if capped:
+                        restart_browser_reason = f"hourly_cap_{h_count}/{MAX_TASKS_PER_HOUR}"
+                        log(f"⏸️ بلوغ حد الساعة ({h_count}/{MAX_TASKS_PER_HOUR}) — إيقاف مؤقت")
+                        break
+
                     if time.time() - last_cleanup_time > CLEANUP_INTERVAL_SEC:
                         cleanup_memory("periodic")
                         last_cleanup_time = time.time()
@@ -1822,8 +1912,9 @@ def worker_loop():
                         continue
 
                     if page_has_break_message(pr_page):
-                        log(f"☕ استراحة {LOOP_IDLE_SECONDS}s")
-                        time.sleep(LOOP_IDLE_SECONDS)
+                        idle = jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC)
+                        log(f"☕ استراحة {idle}s")
+                        time.sleep(idle)
                         continue
 
                     rows = extract_rows(cab)
@@ -1835,14 +1926,15 @@ def worker_loop():
 
                     if not ig_rows:
                         consecutive_empty += 1
-                        log(f"☕ لا مهام IG ({consecutive_empty})")
+                        idle = jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC)
+                        log(f"☕ لا مهام IG ({consecutive_empty}) — انتظار {idle}s")
                         try:
                             pr_page.reload(wait_until="domcontentloaded", timeout=25000)
                             pr_page.wait_for_timeout(2500)
                             last_reload_time = time.time()
                         except Exception:
                             pass
-                        time.sleep(LOOP_IDLE_SECONDS)
+                        time.sleep(idle)
                         continue
 
                     consecutive_empty = 0
@@ -1865,6 +1957,12 @@ def worker_loop():
                     consecutive_skips = 0
 
                     while processed < MAX_TASKS_PER_CYCLE:
+                        capped, h_count, _ = hourly_cap_reached()
+                        if capped:
+                            restart_browser_reason = f"hourly_cap_{h_count}/{MAX_TASKS_PER_HOUR}"
+                            log(f"⏸️ بلوغ حد الساعة ({h_count}/{MAX_TASKS_PER_HOUR})")
+                            break
+
                         if time.time() - last_cleanup_time > CLEANUP_INTERVAL_SEC:
                             cleanup_memory("periodic_task")
                             last_cleanup_time = time.time()
@@ -1971,7 +2069,7 @@ def worker_loop():
                         break
 
                     s = get_stats()
-                    log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} تحقق_بعد_فشل={s['tasks_verified_after_fail']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
+                    log(f"📊 الدورة: {processed} | مكتمل={s['tasks_completed']} آخر_ساعة={s['hourly_completed']}/{MAX_TASKS_PER_HOUR} فشل={s['tasks_failed']} تخطي={s['tasks_skipped']} بلا_تحقق={s['tasks_no_verify_button']} بلا_url={s['tasks_no_url']} معلقة={s['tasks_stuck_resolved']} mismatch={s['tasks_url_mismatch']} reverted={s['tasks_reverted']}")
 
                     if not force_reload and not page_has_break_message(pr_page):
                         fresh = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=10)
@@ -1988,7 +2086,7 @@ def worker_loop():
                     browser = None
                     gc.collect()
                     cleanup_memory("before_browser_restart")
-                    time.sleep(3)
+                    time.sleep(jitter_sec(4, 10))
 
         except MemoryError as exc:
             log(f"🧠 MemoryError: {exc} - إعادة تشغيل العملية")
@@ -2038,7 +2136,7 @@ def _watchdog_loop():
                 st = STATS.get("status")
                 hb = last_heartbeat_at
             alive = worker_thread is not None and worker_thread.is_alive()
-            if st == "running" and (not alive or (time.time() - hb > WATCHDOG_STALL_SECONDS)):
+            if st in ("running", "hourly_cap_wait") and (not alive or (time.time() - hb > WATCHDOG_STALL_SECONDS)):
                 stalled_for = int(time.time() - hb)
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 🛡️ Watchdog: توقف أو تعليق ({stalled_for}s, alive={alive}) - إعادة تشغيل العملية", flush=True)
                 save_state()
@@ -2094,6 +2192,8 @@ def health():
         "pr_logged_in": s.get("pr_logged_in"),
         "ig_logged_in": s.get("ig_logged_in"),
         "tasks_completed": s.get("tasks_completed"),
+        "hourly_completed": s.get("hourly_completed"),
+        "max_tasks_per_hour": s.get("max_tasks_per_hour"),
         "tasks_failed": s.get("tasks_failed"),
         "tasks_skipped": s.get("tasks_skipped"),
         "tasks_reverted": s.get("tasks_reverted"),
