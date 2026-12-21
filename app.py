@@ -20,15 +20,42 @@ PR_TASKS_URL = os.getenv("PR_TASKS_URL", f"{PR_BASE_URL}/tasks?net=instagram")
 PR_COOKIES_RAW = os.getenv("PR_COOKIES_JSON", "[]")
 IG_COOKIES_RAW = os.getenv("IG_COOKIES_JSON", "[]")
 
-# إضافات storage_state (تدعم Base64 أو مسار ملف - مع الحفاظ على fallback الكوكيز)
+# إضافات storage_state (تُستخدم للتهيئة الأولية فقط إذا كان البروفايل فارغاً)
 PR_STORAGE_STATE_FILE = os.getenv("PR_STORAGE_STATE_FILE", "").strip()
 IG_STORAGE_STATE_FILE = os.getenv("IG_STORAGE_STATE_FILE", "").strip()
 PR_STORAGE_STATE_B64 = os.getenv("PR_STORAGE_STATE_B64", "").strip()
 IG_STORAGE_STATE_B64 = os.getenv("IG_STORAGE_STATE_B64", "").strip()
 
+# مجلدات البروفايل الثابت (على Render المجاني ضعها في /tmp؛ وعلى Disk/VPS/جهاز ضع مساراً دائماً)
+PR_USER_DATA_DIR = os.getenv("PR_USER_DATA_DIR", "/tmp/pr_profile").strip()
+IG_USER_DATA_DIR = os.getenv("IG_USER_DATA_DIR", "/tmp/ig_profile").strip()
+USE_PERSISTENT_PROFILE = os.getenv("USE_PERSISTENT_PROFILE", "true").strip().lower() not in ("0", "false", "no")
+
+# ثبات البصمة وبروكسي إنستغرام (اختياري)
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+PR_USER_AGENT = os.getenv("PR_USER_AGENT", DEFAULT_UA).strip() or DEFAULT_UA
+IG_USER_AGENT = os.getenv("IG_USER_AGENT", DEFAULT_UA).strip() or DEFAULT_UA
+IG_LOCALE = os.getenv("IG_LOCALE", "en-US").strip() or "en-US"
+IG_FIXED_VIEWPORT = os.getenv("IG_FIXED_VIEWPORT", "true").strip().lower() not in ("0", "false", "no")
+
+IG_PROXY_SERVER = os.getenv("IG_PROXY_SERVER", "").strip()
+IG_PROXY_USERNAME = os.getenv("IG_PROXY_USERNAME", "").strip()
+IG_PROXY_PASSWORD = os.getenv("IG_PROXY_PASSWORD", "").strip()
+
+# إعدادات السلوك وتقليل الشكوك
+IG_RELOAD_ON_VERIFY = os.getenv("IG_RELOAD_ON_VERIFY", "false").strip().lower() in ("1", "true", "yes")
+IG_CIRCUIT_BREAKER_SEC = max(120, int(os.getenv("IG_CIRCUIT_BREAKER_SEC", "1800")))
+IG_RISK_STREAK_THRESHOLD = max(2, int(os.getenv("IG_RISK_STREAK_THRESHOLD", "2")))
+TASK_PACING_MIN_SEC = max(5, int(os.getenv("TASK_PACING_MIN_SEC", "15")))
+TASK_PACING_MAX_SEC = max(TASK_PACING_MIN_SEC, int(os.getenv("TASK_PACING_MAX_SEC", "45")))
+
 HEADLESS = os.getenv("HEADLESS", "true").strip().lower() not in ("0", "false", "no")
 MAX_TASKS_PER_CYCLE = max(1, int(os.getenv("MAX_TASKS_PER_CYCLE", "50")))
-MAX_TASKS_PER_HOUR = max(1, int(os.getenv("MAX_TASKS_PER_HOUR", "15")))
+MAX_TASKS_PER_HOUR = max(1, int(os.getenv("MAX_TASKS_PER_HOUR", "10")))
 HOURLY_CAP_SLEEP_SEC = max(30, int(os.getenv("HOURLY_CAP_SLEEP_SEC", "180")))
 
 LOOP_IDLE_SECONDS = max(15, int(os.getenv("LOOP_IDLE_SECONDS", "120")))
@@ -40,10 +67,10 @@ BLOCK_HEAVY_MEDIA = os.getenv("BLOCK_HEAVY_MEDIA", "false").strip().lower() in (
 VERIFY_PERSISTENCE = os.getenv("VERIFY_PERSISTENCE", "true").strip().lower() in ("1", "true", "yes")
 PERSISTENCE_WAIT_SEC = max(1, int(os.getenv("PERSISTENCE_WAIT_SEC", "2")))
 
-RETRY_COOLDOWN_SEC = max(30, int(os.getenv("RETRY_COOLDOWN_SEC", "120")))
-SKIP_COOLDOWN_SEC = max(10, int(os.getenv("SKIP_COOLDOWN_SEC", "20")))
-MISSING_ROW_COOLDOWN_SEC = max(20, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "45")))
-RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "300")))
+RETRY_COOLDOWN_SEC = max(30, int(os.getenv("RETRY_COOLDOWN_SEC", "180")))
+SKIP_COOLDOWN_SEC = max(10, int(os.getenv("SKIP_COOLDOWN_SEC", "30")))
+MISSING_ROW_COOLDOWN_SEC = max(20, int(os.getenv("MISSING_ROW_COOLDOWN_SEC", "60")))
+RATE_LIMIT_WAIT_SEC = max(60, int(os.getenv("RATE_LIMIT_WAIT_SEC", "600")))
 MAX_ATTEMPTS_PER_TASK = max(1, int(os.getenv("MAX_ATTEMPTS_PER_TASK", "2")))
 
 VERIFY_BUTTON_TIMEOUT = max(4, int(os.getenv("VERIFY_BUTTON_TIMEOUT", "8")))
@@ -65,19 +92,21 @@ VERIFY_RESPONSE_WAIT_MAX_SEC = max(VERIFY_RESPONSE_WAIT_MIN_SEC, int(os.getenv("
 # ============================================================
 # Strict Memory / Recovery Config
 # ============================================================
-MEMORY_MAX_MB = max(180, int(os.getenv("MEMORY_MAX_MB", "300")))
+MEMORY_MAX_MB = max(180, int(os.getenv("MEMORY_MAX_MB", "310")))
+JS_HEAP_MAX_MB = max(160, int(os.getenv("JS_HEAP_MAX_MB", "256")))
+MAX_STATE_ENTRIES = max(200, int(os.getenv("MAX_STATE_ENTRIES", "2000")))
 BROWSER_RESTART_EVERY_N_TASKS = max(1, int(os.getenv("BROWSER_RESTART_EVERY_N_TASKS", "3")))
 BROWSER_RESTART_EVERY_SECONDS = max(60, int(os.getenv("BROWSER_RESTART_EVERY_SECONDS", "300")))
 CLEANUP_INTERVAL_SEC = max(30, int(os.getenv("CLEANUP_INTERVAL_SEC", "75")))
 COMPLETED_RETENTION_SEC = max(3600, int(os.getenv("COMPLETED_RETENTION_SEC", "43200")))
-WATCHDOG_STALL_SECONDS = max(60, int(os.getenv("WATCHDOG_STALL_SECONDS", "180")))
+WATCHDOG_STALL_SECONDS = max(90, int(os.getenv("WATCHDOG_STALL_SECONDS", "240")))
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 
 # ============================================================
 # Runtime State
 # ============================================================
 STATS = {
-    "status": "starting", "auth_mode": "cookies",
+    "status": "starting", "auth_mode": "persistent_profile",
     "pr_logged_in": False, "ig_logged_in": False,
     "tasks_completed": 0, "tasks_failed": 0, "tasks_skipped": 0,
     "tasks_no_verify_button": 0, "tasks_stuck_resolved": 0,
@@ -87,6 +116,9 @@ STATS = {
     "last_log": "Initializing...", "started_at": None,
     "today_sum": 0, "today_tasks": 0, "uncredited_warning": 0,
     "unsupported_tasks": {},
+    "ig_risk_streak": 0,
+    "ig_circuit_open_until": 0.0,
+    "ig_proxy_enabled": bool(IG_PROXY_SERVER),
 }
 
 stats_lock = threading.RLock()
@@ -113,6 +145,21 @@ def jitter_sec(min_sec, max_sec):
     if max_sec <= min_sec:
         return float(min_sec)
     return round(random.uniform(float(min_sec), float(max_sec)), 2)
+
+
+def touch_heartbeat():
+    global last_heartbeat_at
+    with stats_lock:
+        last_heartbeat_at = time.time()
+
+
+def sleep_with_heartbeat(seconds, step=15.0):
+    remaining = max(0.0, float(seconds))
+    while remaining > 0:
+        chunk = min(step, remaining)
+        time.sleep(chunk)
+        remaining -= chunk
+        touch_heartbeat()
 
 
 def _prune_hourly_locked(now=None):
@@ -144,12 +191,11 @@ def hourly_cap_reached():
 
 
 def log(msg):
-    global last_heartbeat_at
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     print(line, flush=True)
     with stats_lock:
         STATS["last_log"] = str(msg)
-        last_heartbeat_at = time.time()
+    touch_heartbeat()
 
 
 def set_stat(key, val):
@@ -170,9 +216,76 @@ def get_stats():
 
 
 # ============================================================
+# Risk / Circuit Breaker Helpers
+# ============================================================
+def record_ig_outcome(ok, reason):
+    risk_reasons = {
+        "ig_challenge", "ig_captcha", "ig_suspended", "ig_rate_limited",
+        "ig_not_logged_in", "follow_reverted_after_reload",
+        "follow_reverted_after_recheck", "like_reverted_after_reload",
+        "like_reverted_after_recheck",
+    }
+    with stats_lock:
+        if ok and reason not in risk_reasons:
+            STATS["ig_risk_streak"] = 0
+            return False
+
+        if reason in risk_reasons:
+            streak = int(STATS.get("ig_risk_streak", 0)) + 1
+            STATS["ig_risk_streak"] = streak
+            hard_block = reason in ("ig_challenge", "ig_captcha", "ig_suspended", "ig_rate_limited", "ig_not_logged_in")
+            if hard_block or streak >= IG_RISK_STREAK_THRESHOLD:
+                until = time.time() + IG_CIRCUIT_BREAKER_SEC
+                STATS["ig_circuit_open_until"] = max(float(STATS.get("ig_circuit_open_until", 0.0)), until)
+                STATS["ig_risk_streak"] = 0
+                return True
+    return False
+
+
+def ig_circuit_open():
+    now = time.time()
+    with stats_lock:
+        until = float(STATS.get("ig_circuit_open_until", 0.0))
+        if until > now:
+            return True, int(until - now)
+        STATS["ig_circuit_open_until"] = 0.0
+        return False, 0
+
+
+def _build_ig_proxy():
+    if not IG_PROXY_SERVER:
+        return None
+    proxy = {"server": IG_PROXY_SERVER}
+    if IG_PROXY_USERNAME:
+        proxy["username"] = IG_PROXY_USERNAME
+    if IG_PROXY_PASSWORD:
+        proxy["password"] = IG_PROXY_PASSWORD
+    return proxy
+
+
+# ============================================================
 # Memory / State Persistence Helpers
 # ============================================================
+def _read_cgroup_memory_mb():
+    for path in (
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ):
+        try:
+            if os.path.exists(path):
+                with open(path, "r") as f:
+                    val = int(f.read().strip())
+                    if val > 0:
+                        return val / (1024.0 * 1024.0)
+        except Exception:
+            pass
+    return 0.0
+
+
 def get_memory_mb():
+    cg = _read_cgroup_memory_mb()
+    if cg > 0:
+        return cg
     try:
         with open("/proc/self/status") as f:
             for line in f:
@@ -185,6 +298,14 @@ def get_memory_mb():
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
     except Exception:
         return 0.0
+
+
+def _trim_dict_to_cap(d, cap):
+    if len(d) <= cap:
+        return
+    items = sorted(d.items(), key=lambda kv: kv[1] if isinstance(kv[1], (int, float)) else 0.0)
+    for k, _ in items[:len(d) - cap]:
+        d.pop(k, None)
 
 
 def _request_force_reload():
@@ -207,6 +328,9 @@ def _prune_state_locked(now=None):
         for k, ts in list(d.items()):
             if not isinstance(ts, (int, float)) or now - ts > 3600:
                 d.pop(k, None)
+    _trim_dict_to_cap(recently_attempted, MAX_STATE_ENTRIES)
+    _trim_dict_to_cap(missing_rows, MAX_STATE_ENTRIES)
+
     for k in list(task_attempts.keys()):
         if k not in recently_attempted:
             task_attempts.pop(k, None)
@@ -217,6 +341,8 @@ def _prune_state_locked(now=None):
         if not isinstance(ts, (int, float)) or now - ts > COMPLETED_RETENTION_SEC:
             completed_task_times.pop(k, None)
             completed_task_ids.discard(k)
+    _trim_dict_to_cap(completed_task_times, MAX_STATE_ENTRIES)
+    completed_task_ids.intersection_update(completed_task_times.keys())
 
 
 def save_state():
@@ -322,11 +448,13 @@ def mark_completed(tid):
     with _state_lock:
         completed_task_ids.add(tid)
         completed_task_times[tid] = time.time()
+        _trim_dict_to_cap(completed_task_times, MAX_STATE_ENTRIES)
+        completed_task_ids.intersection_update(completed_task_times.keys())
     save_state()
 
 
 # ============================================================
-# Cookies & Storage State Helpers
+# Cookies & Persistent Profile Helpers
 # ============================================================
 def parse_cookies(raw_json, default_domain):
     try:
@@ -368,54 +496,145 @@ def parse_cookies(raw_json, default_domain):
     return cookies
 
 
-def _load_storage_state_cookies(file_path, b64_raw, tmp_path, default_domain):
-    src = None
+def _extract_initial_cookies(file_path, b64_raw, raw_cookies_json, default_domain):
+    src_data = None
     if file_path and os.path.exists(file_path):
-        src = file_path
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                src_data = json.load(f)
+        except Exception:
+            src_data = None
     elif b64_raw:
         try:
             cleaned = "".join(b64_raw.split())
             raw_bytes = base64.b64decode(cleaned)
-            os.makedirs(os.path.dirname(os.path.abspath(tmp_path)), exist_ok=True)
-            with open(tmp_path, "wb") as f:
-                f.write(raw_bytes)
-            src = tmp_path
+            src_data = json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
             log(f"⚠️ خطأ فك Base64 لـ {default_domain}: {type(exc).__name__}")
-            return []
-    if not src:
-        return []
+            src_data = None
+
+    if isinstance(src_data, dict):
+        raw_cookies = src_data.get("cookies") if isinstance(src_data.get("cookies"), list) else []
+        cookies = parse_cookies(json.dumps(raw_cookies, ensure_ascii=False), default_domain)
+        if cookies:
+            return cookies
+    elif isinstance(src_data, list):
+        cookies = parse_cookies(json.dumps(src_data, ensure_ascii=False), default_domain)
+        if cookies:
+            return cookies
+
+    return parse_cookies(raw_cookies_json, default_domain)
+
+
+def _profile_is_initialized(user_data_dir):
+    marker = os.path.join(user_data_dir, ".profile_ready")
+    return os.path.exists(marker) and os.path.isdir(os.path.join(user_data_dir, "Default"))
+
+
+def _clear_stale_locks(user_data_dir):
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = os.path.join(user_data_dir, lock_name)
+        try:
+            if os.path.lexists(p):
+                os.unlink(p)
+        except Exception:
+            pass
+
+
+def _persistent_args():
+    return [
+        "--no-sandbox", "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage", "--disable-gpu",
+        "--disable-extensions", "--mute-audio", "--no-first-run",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-ipc-flooding-protection",
+        f"--js-flags=--max-old-space-size={JS_HEAP_MAX_MB}",
+    ]
+
+
+def _close_context_safely(ctx, user_data_dir=None):
+    if ctx:
+        try:
+            for pg in list(ctx.pages):
+                try:
+                    if not pg.is_closed():
+                        pg.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            ctx.close()
+        except Exception:
+            pass
+    if USE_PERSISTENT_PROFILE and user_data_dir:
+        _clear_stale_locks(user_data_dir)
+
+
+def ensure_persistent_profile(playwright_obj, user_data_dir, locale, user_agent, cookies, domain_label, proxy=None):
+    os.makedirs(user_data_dir, exist_ok=True)
+    _clear_stale_locks(user_data_dir)
+
+    if _profile_is_initialized(user_data_dir):
+        return True
+
+    if not cookies:
+        return False
+
+    log(f"💉 تهيئة البروفايل الثابت لـ {domain_label} مرة واحدة ({user_data_dir})")
+    ctx = None
     try:
-        with open(src, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            raw_cookies = data.get("cookies") if isinstance(data.get("cookies"), list) else []
-        elif isinstance(data, list):
-            raw_cookies = data
-        else:
-            raw_cookies = []
-        return parse_cookies(json.dumps(raw_cookies, ensure_ascii=False), default_domain)
+        kwargs = {
+            "user_data_dir": user_data_dir,
+            "headless": HEADLESS,
+            "viewport": {"width": 1280, "height": 800},
+            "locale": locale,
+            "user_agent": user_agent,
+            "args": _persistent_args(),
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        ctx = playwright_obj.chromium.launch_persistent_context(**kwargs)
+        apply_light_stealth(ctx)
+        ctx.add_cookies(cookies)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        target_url = "https://www.instagram.com/" if "instagram" in domain_label.lower() else PR_TASKS_URL
+        try:
+            page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+        with open(os.path.join(user_data_dir, ".profile_ready"), "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        return True
     except Exception as exc:
-        log(f"⚠️ خطأ قراءة storage_state لـ {default_domain}: {type(exc).__name__}")
-        return []
+        log(f"⚠️ فشل تهيئة بروفايل {domain_label}: {type(exc).__name__}")
+        return False
+    finally:
+        _close_context_safely(ctx, user_data_dir)
+        gc.collect()
 
 
-def resolve_cookies_with_storage_state():
-    pr_cookies = _load_storage_state_cookies(
-        PR_STORAGE_STATE_FILE, PR_STORAGE_STATE_B64, "/tmp/pr_storage_from_b64.json", ".pr.social"
-    )
-    ig_cookies = _load_storage_state_cookies(
-        IG_STORAGE_STATE_FILE, IG_STORAGE_STATE_B64, "/tmp/ig_storage_from_b64.json", ".instagram.com"
-    )
-
-    used_state = bool(pr_cookies and ig_cookies)
-    if not pr_cookies:
-        pr_cookies = parse_cookies(PR_COOKIES_RAW, ".pr.social")
-    if not ig_cookies:
-        ig_cookies = parse_cookies(IG_COOKIES_RAW, ".instagram.com")
-
-    set_stat("auth_mode", "storage_state" if used_state else "cookies")
-    return pr_cookies, ig_cookies
+def open_persistent_context(playwright_obj, user_data_dir, locale, user_agent, viewport, proxy=None):
+    os.makedirs(user_data_dir, exist_ok=True)
+    _clear_stale_locks(user_data_dir)
+    kwargs = {
+        "user_data_dir": user_data_dir,
+        "headless": HEADLESS,
+        "viewport": viewport,
+        "locale": locale,
+        "user_agent": user_agent,
+        "args": _persistent_args(),
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+    ctx = playwright_obj.chromium.launch_persistent_context(**kwargs)
+    apply_light_stealth(ctx)
+    apply_optional_routing(ctx)
+    return ctx
 
 
 # ============================================================
@@ -448,25 +667,45 @@ def apply_light_stealth(context):
         pass
 
 
-def new_ig_context(browser, ig_cookies):
-    viewports = [
-        {"width": 1280, "height": 800},
-        {"width": 1366, "height": 768},
-        {"width": 1440, "height": 900},
-    ]
-    ctx = browser.new_context(
-        viewport=random.choice(viewports),
-        locale="en-US",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-    )
+def new_ig_context(playwright_obj, browser, ig_cookies):
+    if IG_FIXED_VIEWPORT:
+        vp = {"width": 1280, "height": 800}
+    else:
+        viewports = [
+            {"width": 1280, "height": 800},
+            {"width": 1366, "height": 768},
+            {"width": 1440, "height": 900},
+        ]
+        vp = random.choice(viewports)
+
+    if USE_PERSISTENT_PROFILE and IG_USER_DATA_DIR:
+        return open_persistent_context(
+            playwright_obj, IG_USER_DATA_DIR, IG_LOCALE, IG_USER_AGENT, vp, proxy=_build_ig_proxy()
+        )
+
+    kwargs = {
+        "viewport": vp,
+        "locale": IG_LOCALE,
+        "user_agent": IG_USER_AGENT,
+    }
+    proxy = _build_ig_proxy()
+    if proxy:
+        kwargs["proxy"] = proxy
+    ctx = browser.new_context(**kwargs)
     apply_light_stealth(ctx)
     apply_optional_routing(ctx)
     ctx.add_cookies(ig_cookies)
     return ctx
+
+
+def _close_temp_ig(ig_ctx, ig_page):
+    try:
+        if ig_page and not ig_page.is_closed():
+            ig_page.close()
+    except Exception:
+        pass
+    _close_context_safely(ig_ctx, IG_USER_DATA_DIR)
+    gc.collect()
 
 
 def dismiss_ig_popups(ig_page):
@@ -712,7 +951,7 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
         if initial == 'unknown':
             return False, "follow_button_not_found"
 
-        ig_page.wait_for_timeout(random.randint(900, 2400))
+        ig_page.wait_for_timeout(random.randint(1200, 2800))
 
         log(f"👆 [#{task_id}] النقر على Follow")
         clicked = False
@@ -755,8 +994,15 @@ def perform_ig_follow(ig_page, target, task_id="", browser=None, ig_cookies=None
             return False, "follow_not_confirmed_ui"
 
         post_wait = jitter_sec(POST_ACTION_WAIT_MIN_SEC, POST_ACTION_WAIT_MAX_SEC)
-        log(f"⏳ [#{task_id}] انتظار {post_wait}s ثم reload للتحقق")
+        log(f"⏳ [#{task_id}] انتظار {post_wait}s للتحقق")
         ig_page.wait_for_timeout(int(post_wait * 1000))
+
+        if not IG_RELOAD_ON_VERIFY:
+            state_now = _check_follow_state_js(ig_page)
+            if state_now == 'follow':
+                inc_stat("tasks_reverted")
+                return False, "follow_reverted_after_reload"
+            return True, "followed_verified_soft"
 
         try:
             ig_page.reload(wait_until="load", timeout=25000)
@@ -916,7 +1162,7 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
         if state in ('unknown', 'no_container'):
             return False, "like_button_not_found"
 
-        ig_page.wait_for_timeout(random.randint(900, 2200))
+        ig_page.wait_for_timeout(random.randint(1200, 2600))
 
         log(f"👆 [#{task_id}] النقر على Like")
         clicked = False
@@ -961,8 +1207,15 @@ def perform_ig_like(ig_page, target, task_id="", browser=None, ig_cookies=None):
             return False, "like_not_confirmed"
 
         post_wait = jitter_sec(POST_ACTION_WAIT_MIN_SEC, POST_ACTION_WAIT_MAX_SEC)
-        log(f"⏳ [#{task_id}] انتظار {post_wait}s ثم reload للتحقق")
+        log(f"⏳ [#{task_id}] انتظار {post_wait}s للتحقق")
         ig_page.wait_for_timeout(int(post_wait * 1000))
+
+        if not IG_RELOAD_ON_VERIFY:
+            state_now = _get_main_post_like_state(ig_page)
+            if state_now == 'unliked':
+                inc_stat("tasks_reverted")
+                return False, "like_reverted_after_reload"
+            return True, "liked_verified_soft"
 
         try:
             ig_page.reload(wait_until="load", timeout=25000)
@@ -1267,7 +1520,7 @@ def _extract_stuck_info(pr_page):
     return action, target
 
 
-def _resolve_stuck_task(pr_page, browser, ig_cookies):
+def _resolve_stuck_task(pr_page, browser, ig_cookies, playwright_obj=None):
     if not _task_is_stuck_initial(pr_page):
         return False
 
@@ -1324,7 +1577,7 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
     exec_action = action
     exec_target = target
 
-    if browser and ig_cookies and (not exec_action or not exec_target):
+    if (browser or USE_PERSISTENT_PROFILE) and (not exec_action or not exec_target):
         ig_url = _extract_any_ig_url(pr_page)
         if ig_url:
             if any(p in ig_url for p in ("/p/", "/reel/", "/tv/")):
@@ -1344,13 +1597,20 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
     ig_ok = False
     ig_reason = "skipped"
 
-    if exec_action in ("follow", "like") and exec_target and browser and ig_cookies:
+    cb_open, cb_rem = ig_circuit_open()
+    if cb_open:
+        log(f"🛑 Circuit Breaker مفعل لـ IG ({cb_rem}s متبقية) — إلغاء المعلقة")
+        _cancel_task(pr_page, "stuck")
+        _request_force_reload()
+        return True
+
+    if exec_action in ("follow", "like") and exec_target and (browser or USE_PERSISTENT_PROFILE):
         log(f"🔄 تنفيذ {exec_action} على IG: {exec_target[:80]}")
         ig_ctx = None
         ig_page = None
         try:
-            ig_ctx = new_ig_context(browser, ig_cookies)
-            ig_page = ig_ctx.new_page()
+            ig_ctx = new_ig_context(playwright_obj, browser, ig_cookies)
+            ig_page = ig_ctx.pages[0] if ig_ctx.pages else ig_ctx.new_page()
             if exec_action == "follow":
                 ig_ok, ig_reason = perform_ig_follow(ig_page, exec_target, task_id="stuck")
             elif exec_action == "like":
@@ -1360,6 +1620,9 @@ def _resolve_stuck_task(pr_page, browser, ig_cookies):
             ig_reason = f"error_{type(e).__name__}"
         finally:
             _close_temp_ig(ig_ctx, ig_page)
+
+        if record_ig_outcome(ig_ok, ig_reason):
+            log(f"🛑 تفعيل Circuit Breaker لـ IG لمدة {IG_CIRCUIT_BREAKER_SEC}s بسبب {ig_reason}")
 
         log(f"🔒 IG للمعلقة: {'✓ مؤكد' if ig_ok else '✗ فشل'} ({ig_reason})")
     else:
@@ -1510,19 +1773,6 @@ def _extract_like_url(pr_page):
     return None
 
 
-def _close_temp_ig(ig_ctx, ig_page):
-    try:
-        if ig_page and not ig_page.is_closed():
-            ig_page.close()
-    except Exception:
-        pass
-    try:
-        if ig_ctx:
-            ig_ctx.close()
-    except Exception:
-        pass
-
-
 def _click_if_visible(page, selectors, timeout_ms=4000):
     for sel in selectors:
         try:
@@ -1588,11 +1838,16 @@ def _is_task_in_panel(pr_page, target):
 # ============================================================
 # CORE
 # ============================================================
-def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0):
+def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_sec=0.0, playwright_obj=None):
     task_id = row.get("id")
     action = str(row.get("action") or "").lower()
     target = str(row.get("target") or "").strip()
     now = time.time()
+
+    cb_open, cb_rem = ig_circuit_open()
+    if cb_open:
+        log(f"🛑 Circuit Breaker مفعل لـ IG ({cb_rem}s متبقية) — تخطي مؤقت لـ #{task_id}")
+        return None
 
     if task_id in completed_task_ids:
         return None
@@ -1634,7 +1889,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 
     if _task_is_stuck_initial(pr_page):
         log(f"⚠️ stuck قبل #{task_id}")
-        _resolve_stuck_task(pr_page, browser, ig_cookies)
+        _resolve_stuck_task(pr_page, browser, ig_cookies, playwright_obj=playwright_obj)
         attempted_reasons[task_id] = "skip"
         save_state()
         return None
@@ -1676,7 +1931,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if not verify_found:
         if _task_is_stuck_initial(pr_page):
             log(f"⚠️ stuck حقيقي بعد timeout #{task_id}")
-            _resolve_stuck_task(pr_page, browser, ig_cookies)
+            _resolve_stuck_task(pr_page, browser, ig_cookies, playwright_obj=playwright_obj)
             attempted_reasons[task_id] = "skip"
             save_state()
             return None
@@ -1724,8 +1979,8 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     reason = "unknown"
 
     try:
-        ig_ctx = new_ig_context(browser, ig_cookies)
-        ig_page = ig_ctx.new_page()
+        ig_ctx = new_ig_context(playwright_obj, browser, ig_cookies)
+        ig_page = ig_ctx.pages[0] if ig_ctx.pages else ig_ctx.new_page()
 
         if action == "follow":
             ok, reason = perform_ig_follow(ig_page, ig_target, task_id=task_id)
@@ -1733,6 +1988,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
             ok, reason = perform_ig_like(ig_page, ig_target, task_id=task_id)
     finally:
         _close_temp_ig(ig_ctx, ig_page)
+
+    if record_ig_outcome(ok, reason):
+        log(f"🛑 تفعيل Circuit Breaker لـ IG لمدة {IG_CIRCUIT_BREAKER_SEC}s بسبب {reason}")
 
     log(f"🔒 IG #{task_id} | {'✓ نجاح' if ok else '✗ فشل'} ({reason})")
 
@@ -1778,6 +2036,9 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
     if checked:
         mark_completed(task_id)
         record_hourly_completion()
+        pacing = jitter_sec(TASK_PACING_MIN_SEC, TASK_PACING_MAX_SEC)
+        log(f"🧘 تهدئة بعد المهمة: {pacing}s")
+        sleep_with_heartbeat(pacing)
         return True
 
     return False
@@ -1786,17 +2047,7 @@ def click_task_action_and_verify(pr_page, browser, ig_cookies, row, site_wait_se
 def launch_browser(playwright_obj):
     return playwright_obj.chromium.launch(
         headless=HEADLESS,
-        args=[
-            "--no-sandbox", "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage", "--disable-gpu",
-            "--disable-extensions", "--mute-audio", "--no-first-run",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--disable-ipc-flooding-protection",
-            "--js-flags=--max-old-space-size=384",
-        ],
+        args=_persistent_args(),
     )
 
 
@@ -1805,57 +2056,91 @@ def launch_browser(playwright_obj):
 # ============================================================
 def worker_loop():
     set_stat("started_at", time.strftime("%Y-%m-%d %H:%M:%S"))
-    pr_cookies, ig_cookies = resolve_cookies_with_storage_state()
-
-    if not pr_cookies or not ig_cookies:
-        set_stat("status", "missing_cookies")
-        log("🛑 يجب ضبط COOKIES أو STORAGE_STATE")
-        return
+    pr_cookies = _extract_initial_cookies(PR_STORAGE_STATE_FILE, PR_STORAGE_STATE_B64, PR_COOKIES_RAW, ".pr.social")
+    ig_cookies = _extract_initial_cookies(IG_STORAGE_STATE_FILE, IG_STORAGE_STATE_B64, IG_COOKIES_RAW, ".instagram.com")
 
     load_state()
     cleanup_memory("startup")
     last_cleanup_time = time.time()
 
+    profiles_bootstrapped = False
+
     while True:
+        cb_open, cb_rem = ig_circuit_open()
+        if cb_open:
+            set_stat("status", "ig_circuit_open")
+            sleep_for = min(120, cb_rem)
+            log(f"🛑 IG Circuit Breaker مفتوح ({cb_rem}s متبقية) — انتظار {sleep_for}s")
+            sleep_with_heartbeat(sleep_for)
+            continue
+
         capped, h_count, h_wait = hourly_cap_reached()
         if capped:
             set_stat("status", "hourly_cap_wait")
             sleep_for = min(HOURLY_CAP_SLEEP_SEC, h_wait)
             log(f"⏸️ وصلنا حد الساعة ({h_count}/{MAX_TASKS_PER_HOUR}) — انتظار {sleep_for}s")
-            time.sleep(sleep_for)
+            sleep_with_heartbeat(sleep_for)
             continue
 
         browser = None
+        pr_ctx = None
         restart_browser_reason = None
         try:
             with sync_playwright() as p:
-                browser = launch_browser(p)
+                if USE_PERSISTENT_PROFILE and PR_USER_DATA_DIR and IG_USER_DATA_DIR:
+                    if not profiles_bootstrapped:
+                        ok_pr = ensure_persistent_profile(
+                            p, PR_USER_DATA_DIR, "ar", PR_USER_AGENT, pr_cookies, "PR.SOCIAL"
+                        )
+                        ok_ig = ensure_persistent_profile(
+                            p, IG_USER_DATA_DIR, IG_LOCALE, IG_USER_AGENT, ig_cookies, "Instagram",
+                            proxy=_build_ig_proxy(),
+                        )
+                        if not ok_pr or not ok_ig:
+                            set_stat("status", "missing_cookies")
+                            log("🛑 يجب ضبط COOKIES أو STORAGE_STATE لتهيئة البروفايل الثابت")
+                            return
+                        profiles_bootstrapped = True
+                        set_stat("auth_mode", "persistent_profile")
 
-                ctx = browser.new_context(
-                    viewport={"width": 1280, "height": 800},
-                    locale="ar",
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                )
-                apply_light_stealth(ctx)
-                ctx.add_cookies(pr_cookies)
-                pr_page = ctx.new_page()
+                    pr_ctx = open_persistent_context(
+                        p, PR_USER_DATA_DIR, "ar", PR_USER_AGENT, {"width": 1280, "height": 800}
+                    )
+                    pr_page = pr_ctx.pages[0] if pr_ctx.pages else pr_ctx.new_page()
+                else:
+                    if not pr_cookies or not ig_cookies:
+                        set_stat("status", "missing_cookies")
+                        log("🛑 يجب ضبط COOKIES أو STORAGE_STATE")
+                        return
+                    browser = launch_browser(p)
+                    pr_ctx = browser.new_context(
+                        viewport={"width": 1280, "height": 800},
+                        locale="ar",
+                        user_agent=PR_USER_AGENT,
+                    )
+                    apply_light_stealth(pr_ctx)
+                    pr_ctx.add_cookies(pr_cookies)
+                    pr_page = pr_ctx.new_page()
 
                 set_stat("status", "verifying_sessions")
                 ig_ctx_check = None
                 ig_page_check = None
                 try:
-                    ig_ctx_check = new_ig_context(browser, ig_cookies)
-                    ig_page_check = ig_ctx_check.new_page()
+                    ig_ctx_check = new_ig_context(p, browser, ig_cookies)
+                    ig_page_check = ig_ctx_check.pages[0] if ig_ctx_check.pages else ig_ctx_check.new_page()
                     if not verify_ig_session(ig_page_check):
                         set_stat("status", "ig_session_invalid")
+                        record_ig_outcome(False, "ig_not_logged_in")
                         _close_temp_ig(ig_ctx_check, ig_page_check)
-                        browser.close()
+                        _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+                        if browser:
+                            try:
+                                browser.close()
+                            except Exception:
+                                pass
+                        pr_ctx = None
                         browser = None
-                        time.sleep(jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC))
+                        sleep_with_heartbeat(jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC))
                         continue
                 finally:
                     _close_temp_ig(ig_ctx_check, ig_page_check)
@@ -1863,9 +2148,15 @@ def worker_loop():
                 cab = open_pr_tasks(pr_page, wait_for_rows=True, max_seconds=25)
                 if not cab:
                     set_stat("status", "pr_session_invalid")
-                    browser.close()
+                    _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+                    if browser:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
+                    pr_ctx = None
                     browser = None
-                    time.sleep(jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC))
+                    sleep_with_heartbeat(jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC))
                     continue
 
                 set_stat("status", "running")
@@ -1882,6 +2173,12 @@ def worker_loop():
                 browser_started_at = time.time()
 
                 while True:
+                    cb_open, cb_rem = ig_circuit_open()
+                    if cb_open:
+                        restart_browser_reason = f"ig_circuit_{cb_rem}s"
+                        log(f"🛑 إيقاف الحلقة مؤقتاً بسبب IG Circuit Breaker ({cb_rem}s)")
+                        break
+
                     capped, h_count, h_wait = hourly_cap_reached()
                     if capped:
                         restart_browser_reason = f"hourly_cap_{h_count}/{MAX_TASKS_PER_HOUR}"
@@ -1910,7 +2207,7 @@ def worker_loop():
 
                     if _task_is_stuck_initial(pr_page):
                         log("🔍 stuck at cycle start")
-                        _resolve_stuck_task(pr_page, browser, ig_cookies)
+                        _resolve_stuck_task(pr_page, browser, ig_cookies, playwright_obj=p)
                         _consume_force_reload()
                         force_reload = True
                         continue
@@ -1938,7 +2235,7 @@ def worker_loop():
                             last_reload_time = time.time()
 
                     if not cab:
-                        time.sleep(10)
+                        sleep_with_heartbeat(10)
                         continue
 
                     page_data = cab.get("page", {}) if isinstance(cab.get("page"), dict) else {}
@@ -1967,13 +2264,13 @@ def worker_loop():
 
                     if state and state not in ("ok", "idle", ""):
                         log(f"🚫 state={state}")
-                        time.sleep(RATE_LIMIT_WAIT_SEC)
+                        sleep_with_heartbeat(RATE_LIMIT_WAIT_SEC)
                         continue
 
                     if page_has_break_message(pr_page):
                         idle = jitter_sec(LOOP_IDLE_MIN_SEC, LOOP_IDLE_MAX_SEC)
                         log(f"☕ استراحة {idle}s")
-                        time.sleep(idle)
+                        sleep_with_heartbeat(idle)
                         continue
 
                     rows = extract_rows(cab)
@@ -1993,7 +2290,7 @@ def worker_loop():
                             last_reload_time = time.time()
                         except Exception:
                             pass
-                        time.sleep(idle)
+                        sleep_with_heartbeat(idle)
                         continue
 
                     consecutive_empty = 0
@@ -2016,6 +2313,11 @@ def worker_loop():
                     consecutive_skips = 0
 
                     while processed < MAX_TASKS_PER_CYCLE:
+                        cb_open, cb_rem = ig_circuit_open()
+                        if cb_open:
+                            restart_browser_reason = f"ig_circuit_{cb_rem}s"
+                            break
+
                         capped, h_count, _ = hourly_cap_reached()
                         if capped:
                             restart_browser_reason = f"hourly_cap_{h_count}/{MAX_TASKS_PER_HOUR}"
@@ -2074,7 +2376,7 @@ def worker_loop():
 
                         result = click_task_action_and_verify(
                             pr_page, browser, ig_cookies, next_row,
-                            site_wait_sec=site_wait,
+                            site_wait_sec=site_wait, playwright_obj=p,
                         )
 
                         if _consume_force_reload():
@@ -2138,47 +2440,57 @@ def worker_loop():
 
                 if restart_browser_reason:
                     log(f"♻️ إنهاء جلسة المتصفح: {restart_browser_reason}")
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
+                    _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+                    if browser:
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
+                    pr_ctx = None
                     browser = None
                     gc.collect()
                     cleanup_memory("before_browser_restart")
-                    time.sleep(jitter_sec(4, 10))
+                    sleep_with_heartbeat(jitter_sec(4, 10))
 
         except MemoryError as exc:
             log(f"🧠 MemoryError: {exc} - إعادة تشغيل العملية")
-            try:
-                if browser:
+            _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+            if browser:
+                try:
                     browser.close()
-            except Exception:
-                pass
+                except Exception:
+                    pass
             save_state()
             os._exit(1)
         except PlaywrightTimeoutError as exc:
             log(f"⏳ مهلة: {exc}")
-            try:
-                if browser:
+            _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+            if browser:
+                try:
                     browser.close()
-            except Exception:
-                pass
-            time.sleep(5)
+                except Exception:
+                    pass
+            sleep_with_heartbeat(5)
         except Exception as exc:
             log(f"❌ خطأ: {type(exc).__name__}: {str(exc)[:200]}")
-            try:
-                if browser:
+            _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+            if browser:
+                try:
                     browser.close()
-            except Exception:
-                pass
-            time.sleep(5)
+                except Exception:
+                    pass
+            sleep_with_heartbeat(5)
         finally:
-            try:
-                if browser:
+            _close_context_safely(pr_ctx, PR_USER_DATA_DIR)
+            if browser:
+                try:
                     browser.close()
-            except Exception:
-                pass
+                except Exception:
+                    pass
+            pr_ctx = None
             browser = None
+            if USE_PERSISTENT_PROFILE and IG_USER_DATA_DIR:
+                _clear_stale_locks(IG_USER_DATA_DIR)
             gc.collect()
             save_state()
             try:
@@ -2195,7 +2507,7 @@ def _watchdog_loop():
                 st = STATS.get("status")
                 hb = last_heartbeat_at
             alive = worker_thread is not None and worker_thread.is_alive()
-            if st in ("running", "hourly_cap_wait") and (not alive or (time.time() - hb > WATCHDOG_STALL_SECONDS)):
+            if st in ("running", "hourly_cap_wait", "ig_circuit_open") and (not alive or (time.time() - hb > WATCHDOG_STALL_SECONDS)):
                 stalled_for = int(time.time() - hb)
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 🛡️ Watchdog: توقف أو تعليق ({stalled_for}s, alive={alive}) - إعادة تشغيل العملية", flush=True)
                 save_state()
@@ -2246,11 +2558,15 @@ def index():
 @app.route("/health")
 def health():
     s = get_stats()
+    cb_open, cb_rem = ig_circuit_open()
     return jsonify({
         "ok": True, "status": s.get("status"),
         "auth_mode": s.get("auth_mode"),
         "pr_logged_in": s.get("pr_logged_in"),
         "ig_logged_in": s.get("ig_logged_in"),
+        "ig_proxy_enabled": s.get("ig_proxy_enabled"),
+        "ig_circuit_open": cb_open,
+        "ig_circuit_remaining_sec": cb_rem,
         "tasks_completed": s.get("tasks_completed"),
         "hourly_completed": s.get("hourly_completed"),
         "max_tasks_per_hour": s.get("max_tasks_per_hour"),
